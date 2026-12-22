@@ -1,6 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { extractMentions, PostMessageInputSchema } from "./index.js";
+import {
+  canTransitionTask,
+  extractMentions,
+  PostMessageInputSchema,
+} from "./index.js";
 
 describe("extractMentions", () => {
   it("extracts ASCII and CJK mentions without duplicates", () => {
@@ -28,5 +32,17 @@ describe("PostMessageInputSchema", () => {
 
   it("rejects empty content", () => {
     assert.throws(() => PostMessageInputSchema.parse({ content: "   " }));
+  });
+});
+
+describe("canTransitionTask", () => {
+  it("allows valid task state transitions", () => {
+    assert.equal(canTransitionTask("open", "in_progress"), true);
+    assert.equal(canTransitionTask("in_progress", "pending_approval"), true);
+    assert.equal(canTransitionTask("pending_approval", "done"), true);
+  });
+
+  it("rejects invalid transitions like open -> done", () => {
+    assert.equal(canTransitionTask("open", "done"), false);
   });
 });

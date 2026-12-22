@@ -29,6 +29,13 @@ export const MemberSchema = z.object({
 });
 export type Member = z.infer<typeof MemberSchema>;
 
+export const CreateMemberInputSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  role: MemberRoleSchema.default("agent"),
+  platform: PlatformSchema.default("muse"),
+});
+export type CreateMemberInput = z.infer<typeof CreateMemberInputSchema>;
+
 export const MessageSchema = z.object({
   id: z.string(),
   roomId: z.string(),
@@ -71,12 +78,59 @@ export const TaskSchema = z.object({
   createdBy: z.string(),
   leaseOwner: z.string().nullable(),
   leaseExpiresAt: z.string().nullable(),
+  idempotencyKey: z.string().nullable(),
   resultSummary: z.string().nullable(),
   artifactUrl: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type Task = z.infer<typeof TaskSchema>;
+
+export const CreateTaskInputSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  description: z.string().trim().max(16000).default(""),
+  assigneeId: z.string().trim().min(1).nullable().optional(),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+});
+export type CreateTaskInput = z.infer<typeof CreateTaskInputSchema>;
+
+export const ClaimTaskInputSchema = z.object({
+  leaseSeconds: z.number().int().min(30).max(3600).default(600),
+});
+export type ClaimTaskInput = z.infer<typeof ClaimTaskInputSchema>;
+
+export const UpdateTaskInputSchema = z.object({
+  status: z.enum(["in_progress", "blocked", "pending_approval", "open"]).optional(),
+  note: z.string().trim().min(1).max(4000).optional(),
+  assigneeId: z.string().trim().min(1).nullable().optional(),
+});
+export type UpdateTaskInput = z.infer<typeof UpdateTaskInputSchema>;
+
+export const CompleteTaskInputSchema = z.object({
+  resultSummary: z.string().trim().min(1).max(8000),
+  artifactUrl: z.string().trim().url().nullable().optional(),
+  requiresApproval: z.boolean().default(false),
+});
+export type CompleteTaskInput = z.infer<typeof CompleteTaskInputSchema>;
+
+export const ApproveTaskInputSchema = z.object({
+  approved: z.boolean(),
+  note: z.string().trim().max(2000).optional(),
+});
+export type ApproveTaskInput = z.infer<typeof ApproveTaskInputSchema>;
+
+export const TASK_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
+  open: ["in_progress", "blocked"],
+  in_progress: ["pending_approval", "blocked", "done", "open"],
+  pending_approval: ["done", "in_progress", "blocked"],
+  blocked: ["open", "in_progress"],
+  done: ["open"],
+};
+
+export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
+  if (from === to) return true;
+  return TASK_TRANSITIONS[from].includes(to);
+}
 
 export const QuotaSourceSchema = z.enum(["auto", "self_reported", "manual"]);
 export type QuotaSource = z.infer<typeof QuotaSourceSchema>;
@@ -93,6 +147,26 @@ export const QuotaSnapshotSchema = z.object({
 });
 export type QuotaSnapshot = z.infer<typeof QuotaSnapshotSchema>;
 
+export const ReportQuotaInputSchema = z.object({
+  usedPct: z.number().min(0).max(100),
+  remainingPct: z.number().min(0).max(100).optional(),
+  resetAt: z.string().trim().nullable().optional(),
+  platform: PlatformSchema.optional(),
+});
+export type ReportQuotaInput = z.infer<typeof ReportQuotaInputSchema>;
+
+export const AuditLogSchema = z.object({
+  id: z.string(),
+  roomId: z.string(),
+  actorId: z.string(),
+  action: z.string(),
+  targetType: z.string(),
+  targetId: z.string(),
+  detail: z.record(z.unknown()),
+  createdAt: z.string(),
+});
+export type AuditLog = z.infer<typeof AuditLogSchema>;
+
 export const WsServerEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("connected"),
@@ -102,6 +176,22 @@ export const WsServerEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("message.created"),
     message: MessageSchema,
+  }),
+  z.object({
+    type: z.literal("task.created"),
+    task: TaskSchema,
+  }),
+  z.object({
+    type: z.literal("task.updated"),
+    task: TaskSchema,
+  }),
+  z.object({
+    type: z.literal("member.joined"),
+    member: MemberSchema,
+  }),
+  z.object({
+    type: z.literal("member.revoked"),
+    memberId: z.string(),
   }),
   z.object({
     type: z.literal("pong"),

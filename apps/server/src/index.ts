@@ -1,86 +1,36 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import {
-  extractMentions,
+  ApproveTaskInputSchema,
+  ClaimTaskInputSchema,
+  CompleteTaskInputSchema,
+  CreateMemberInputSchema,
+  CreateTaskInputSchema,
   PostMessageInputSchema,
-  type Member,
-  type Message,
-  type WsServerEvent,
+  TaskStatusSchema,
+  UpdateTaskInputSchema,
 } from "@relayroom/shared";
 import { requireAuth } from "./auth.js";
+import { createMcpRouter } from "./mcp.js";
 import { rateLimitMiddleware } from "./rate-limit.js";
+import {
+  approveTask,
+  claimTask,
+  completeTask,
+  createMemberWithToken,
+  createTask,
+  getRoomWithMembers,
+  listAuditLogs,
+  listTasks,
+  postMessage,
+  readMessages,
+  revokeMember,
+  ServiceError,
+  updateTask,
+} from "./room-service.js";
 import type { AppVariables, Env } from "./types.js";
 
 export { RoomDO } from "./room-do.js";
-
-interface RoomRow {
-  id: string;
-  name: string;
-  created_at: string;
-}
-
-interface MemberRow {
-  id: string;
-  room_id: string;
-  name: string;
-  role: Member["role"];
-  platform: Member["platform"];
-  status: Member["status"];
-  created_at: string;
-  revoked_at: string | null;
-}
-
-interface MessageRow {
-  id: string;
-  room_id: string;
-  seq: number;
-  sender_id: string;
-  sender_name: string;
-  sender_role: Message["senderRole"];
-  content: string;
-  mentions_json: string;
-  task_id: string | null;
-  reply_to_id: string | null;
-  created_at: string;
-}
-
-function mapMessageRow(row: MessageRow): Message {
-  let mentions: string[] = [];
-  try {
-    const parsed = JSON.parse(row.mentions_json);
-    if (Array.isArray(parsed)) {
-      mentions = parsed.filter((item): item is string => typeof item === "string");
-    }
-  } catch {
-    mentions = [];
-  }
-  return {
-    id: row.id,
-    roomId: row.room_id,
-    seq: row.seq,
-    senderId: row.sender_id,
-    senderName: row.sender_name,
-    senderRole: row.sender_role,
-    content: row.content,
-    mentions,
-    taskId: row.task_id,
-    replyToId: row.reply_to_id,
-    createdAt: row.created_at,
-  };
-}
-
-function mapMemberRow(row: MemberRow): Member {
-  return {
-    id: row.id,
-    roomId: row.room_id,
-    name: row.name,
-    role: row.role,
-    platform: row.platform,
-    status: row.status,
-    createdAt: row.created_at,
-    revokedAt: row.revoked_at,
-  };
-}
 
 export function createApp() {
   const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -90,13 +40,20 @@ export function createApp() {
     const handler = cors({
       origin,
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization"],
+      allowHeaders: ["Content-Type", "Authorization", "Mcp-Session-Id"],
     });
     return handler(c, next);
   });
 
-  app.use("/api/*", rateLimitMiddleware);
-  app.use("/api/*", requireAuth);
+  app.onError((err, c) => {
+    if (err instanceof ServiceError) {
+      return c.json({ error: err.code, message: err.message }, err.status);
+    }
+    return c.json(
+      { error: "internal_error", message: err.message || "Internal server error" },
+      500,
+    );
+  });
 
   app.get("/health", (c) => {
     return c.json({
@@ -106,184 +63,156 @@ export function createApp() {
     });
   });
 
+  // W3: MCP Streamable HTTP endpoint
+  app.route("/mcp", createMcpRouter());
+
+  // W1 + W2: Authenticated REST API
+  app.use("/api/*", rateLimitMiddleware);
+  app.use("/api/*", requireAuth);
+
   app.get("/api/rooms/:roomId", async (c) => {
     const roomId = c.req.param("roomId");
-    const room = await c.env.DB.prepare(
-      `SELECT id, name, created_at FROM rooms WHERE id = ?1 LIMIT 1`,
-    )
-      .bind(roomId)
-      .first<RoomRow>();
+    const data = await getRoomWithMembers(c.env, roomId);
+    return c.json({ ...data, actor: c.get("actor") });
+  });
 
-    if (!room) {
-      return c.json({ error: "not_found", message: "Room not found" }, 404);
+  app.post("/api/rooms/:roomId/members", async (c) => {
+    const roomId = c.req.param("roomId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = CreateMemberInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: "validation_error", message: "Invalid member payload", issues: parsed.error.issues },
+        400,
+      );
     }
+    const result = await createMemberWithToken(c.env, roomId, c.get("actor"), parsed.data);
+    return c.json(result, 201);
+  });
 
-    const membersResult = await c.env.DB.prepare(
-      `SELECT id, room_id, name, role, platform, status, created_at, revoked_at
-       FROM members
-       WHERE room_id = ?1 AND status != 'revoked'
-       ORDER BY created_at ASC`,
-    )
-      .bind(roomId)
-      .all<MemberRow>();
-
-    return c.json({
-      room: {
-        id: room.id,
-        name: room.name,
-        createdAt: room.created_at,
-      },
-      members: (membersResult.results ?? []).map(mapMemberRow),
-      actor: c.get("actor"),
-    });
+  app.post("/api/rooms/:roomId/members/:memberId/revoke", async (c) => {
+    const roomId = c.req.param("roomId");
+    const memberId = c.req.param("memberId");
+    await revokeMember(c.env, roomId, c.get("actor"), memberId);
+    return c.json({ ok: true, memberId });
   });
 
   app.get("/api/rooms/:roomId/messages", async (c) => {
     const roomId = c.req.param("roomId");
-    const limitRaw = Number(c.req.query("limit") ?? "50");
-    const limit = Number.isFinite(limitRaw)
-      ? Math.min(Math.max(Math.trunc(limitRaw), 1), 200)
-      : 50;
+    const limit = Number(c.req.query("limit") ?? "50");
     const afterSeqRaw = c.req.query("afterSeq");
-    const afterSeq = afterSeqRaw !== undefined ? Number(afterSeqRaw) : null;
-
-    let rows: MessageRow[];
-    if (afterSeq !== null && Number.isFinite(afterSeq)) {
-      const result = await c.env.DB.prepare(
-        `SELECT id, room_id, seq, sender_id, sender_name, sender_role, content,
-                mentions_json, task_id, reply_to_id, created_at
-         FROM messages
-         WHERE room_id = ?1 AND seq > ?2
-         ORDER BY seq ASC
-         LIMIT ?3`,
-      )
-        .bind(roomId, Math.trunc(afterSeq), limit)
-        .all<MessageRow>();
-      rows = result.results ?? [];
-    } else {
-      const result = await c.env.DB.prepare(
-        `SELECT id, room_id, seq, sender_id, sender_name, sender_role, content,
-                mentions_json, task_id, reply_to_id, created_at
-         FROM messages
-         WHERE room_id = ?1
-         ORDER BY seq DESC
-         LIMIT ?2`,
-      )
-        .bind(roomId, limit)
-        .all<MessageRow>();
-      rows = (result.results ?? []).reverse();
-    }
-
-    return c.json({
-      messages: rows.map(mapMessageRow),
-    });
+    const afterSeq = afterSeqRaw !== undefined ? Number(afterSeqRaw) : undefined;
+    const messages = await readMessages(c.env, roomId, { limit, afterSeq });
+    return c.json({ messages });
   });
 
   app.post("/api/rooms/:roomId/messages", async (c) => {
     const roomId = c.req.param("roomId");
-    const actor = c.get("actor");
-
-    let rawBody: unknown;
-    try {
-      rawBody = await c.req.json();
-    } catch {
-      return c.json(
-        { error: "invalid_json", message: "Request body must be valid JSON" },
-        400,
-      );
-    }
-
-    const parsed = PostMessageInputSchema.safeParse(rawBody);
+    const raw = await c.req.json().catch(() => null);
+    const parsed = PostMessageInputSchema.safeParse(raw);
     if (!parsed.success) {
       return c.json(
-        {
-          error: "validation_error",
-          message: "Invalid message payload",
-          issues: parsed.error.issues,
-        },
+        { error: "validation_error", message: "Invalid message payload", issues: parsed.error.issues },
         400,
       );
     }
+    const message = await postMessage(c.env, roomId, c.get("actor"), parsed.data);
+    return c.json({ message }, 201);
+  });
 
-    const room = await c.env.DB.prepare(
-      `SELECT id FROM rooms WHERE id = ?1 LIMIT 1`,
-    )
-      .bind(roomId)
-      .first<{ id: string }>();
-
-    if (!room) {
-      return c.json({ error: "not_found", message: "Room not found" }, 404);
+  app.get("/api/rooms/:roomId/tasks", async (c) => {
+    const roomId = c.req.param("roomId");
+    const statusRaw = c.req.query("status");
+    const statusParsed = statusRaw ? TaskStatusSchema.safeParse(statusRaw) : null;
+    if (statusParsed && !statusParsed.success) {
+      return c.json({ error: "validation_error", message: "Invalid status filter" }, 400);
     }
-
-    const doId = c.env.ROOM_DO.idFromName(roomId);
-    const stub = c.env.ROOM_DO.get(doId);
-
-    const seqRes = await stub.fetch("https://room-do/next-seq", {
-      method: "POST",
+    const tasks = await listTasks(c.env, roomId, {
+      status: statusParsed?.success ? statusParsed.data : undefined,
+      assigneeId: c.req.query("assigneeId") ?? undefined,
     });
-    if (!seqRes.ok) {
+    return c.json({ tasks });
+  });
+
+  app.post("/api/rooms/:roomId/tasks", async (c) => {
+    const roomId = c.req.param("roomId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = CreateTaskInputSchema.safeParse(raw);
+    if (!parsed.success) {
       return c.json(
-        { error: "internal_error", message: "Failed to allocate message seq" },
-        500,
+        { error: "validation_error", message: "Invalid task payload", issues: parsed.error.issues },
+        400,
       );
     }
-    const { seq } = (await seqRes.json()) as { seq: number };
+    const task = await createTask(c.env, roomId, c.get("actor"), parsed.data);
+    return c.json({ task }, 201);
+  });
 
-    const senderName =
-      actor.isAdmin && parsed.data.senderName
-        ? parsed.data.senderName
-        : actor.name;
-    const mentions = extractMentions(parsed.data.content);
-    const now = new Date().toISOString();
-    const id = crypto.randomUUID();
+  app.post("/api/rooms/:roomId/tasks/:taskId/claim", async (c) => {
+    const roomId = c.req.param("roomId");
+    const taskId = c.req.param("taskId");
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = ClaimTaskInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: "validation_error", message: "Invalid claim payload", issues: parsed.error.issues },
+        400,
+      );
+    }
+    const task = await claimTask(c.env, roomId, c.get("actor"), taskId, parsed.data);
+    return c.json({ task });
+  });
 
-    await c.env.DB.prepare(
-      `INSERT INTO messages (
-         id, room_id, seq, sender_id, sender_name, sender_role,
-         content, mentions_json, task_id, reply_to_id, created_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
-    )
-      .bind(
-        id,
-        roomId,
-        seq,
-        actor.id,
-        senderName,
-        actor.role,
-        parsed.data.content,
-        JSON.stringify(mentions),
-        parsed.data.taskId ?? null,
-        parsed.data.replyToId ?? null,
-        now,
-      )
-      .run();
+  app.patch("/api/rooms/:roomId/tasks/:taskId", async (c) => {
+    const roomId = c.req.param("roomId");
+    const taskId = c.req.param("taskId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = UpdateTaskInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: "validation_error", message: "Invalid update payload", issues: parsed.error.issues },
+        400,
+      );
+    }
+    const task = await updateTask(c.env, roomId, c.get("actor"), taskId, parsed.data);
+    return c.json({ task });
+  });
 
-    const message: Message = {
-      id,
-      roomId,
-      seq,
-      senderId: actor.id,
-      senderName,
-      senderRole: actor.role,
-      content: parsed.data.content,
-      mentions,
-      taskId: parsed.data.taskId ?? null,
-      replyToId: parsed.data.replyToId ?? null,
-      createdAt: now,
-    };
+  app.post("/api/rooms/:roomId/tasks/:taskId/complete", async (c) => {
+    const roomId = c.req.param("roomId");
+    const taskId = c.req.param("taskId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = CompleteTaskInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: "validation_error", message: "Invalid complete payload", issues: parsed.error.issues },
+        400,
+      );
+    }
+    const task = await completeTask(c.env, roomId, c.get("actor"), taskId, parsed.data);
+    return c.json({ task });
+  });
 
-    const event: WsServerEvent = {
-      type: "message.created",
-      message,
-    };
+  app.post("/api/rooms/:roomId/tasks/:taskId/approve", async (c) => {
+    const roomId = c.req.param("roomId");
+    const taskId = c.req.param("taskId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = ApproveTaskInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: "validation_error", message: "Invalid approve payload", issues: parsed.error.issues },
+        400,
+      );
+    }
+    const task = await approveTask(c.env, roomId, c.get("actor"), taskId, parsed.data);
+    return c.json({ task });
+  });
 
-    await stub.fetch("https://room-do/broadcast", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(event),
-    });
-
-    return c.json({ message }, 201);
+  app.get("/api/rooms/:roomId/audit-logs", async (c) => {
+    const roomId = c.req.param("roomId");
+    const limit = Number(c.req.query("limit") ?? "50");
+    const logs = await listAuditLogs(c.env, roomId, limit);
+    return c.json({ logs });
   });
 
   app.get("/api/rooms/:roomId/ws", async (c) => {
