@@ -1,0 +1,2 @@
+# Copy to .dev.vars for local wrangler dev
+RELAYROOM_ADMIN_TOKEN=dev-admin-token-change-me

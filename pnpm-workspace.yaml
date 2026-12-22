@@ -1,0 +1,8 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+minimumReleaseAgeExclude:
+  - wrangler@4.177.0
+allowBuilds:
+  esbuild: true
+  workerd: true
