@@ -31,7 +31,7 @@ function MemberAvatar({
 }: {
   name: string;
   avatarUrl?: string | null;
-  size?: "sm" | "md";
+  size?: "sm" | "md" | "lg";
 }) {
   const [failed, setFailed] = useState(false);
   const initial = (name.trim().slice(0, 1) || "?").toUpperCase();
@@ -769,38 +769,42 @@ export function App() {
                   const isSelf = actorId !== null && m.senderId === actorId;
                   const senderAvatar = resolveMemberAvatar(memberById.get(m.senderId));
                   return (
-                    <article key={m.id} className="msg">
-                      <header className="msg-header">
-                        <MemberAvatar name={m.senderName} avatarUrl={senderAvatar} size="md" />
-                        <span className="msg-sender">{m.senderName}</span>
-                        <span className={`badge ${m.senderRole}`}>{m.senderRole}</span>
-                        <span className="badge">#{m.seq}</span>
-                        <time className="msg-time">
-                          {new Date(m.createdAt).toLocaleTimeString()}
-                        </time>
-                      </header>
-                      <div className="msg-content">
-                        {renderContentWithMentions(m.content, memberNameSet)}
+                    <article key={m.id} className={`msg-row ${isSelf ? "self" : ""}`}>
+                      <MemberAvatar name={m.senderName} avatarUrl={senderAvatar} size="lg" />
+                      <div className="msg-body">
+                        <header className="msg-header">
+                          <span className="msg-sender">{m.senderName}</span>
+                          <span className={`badge ${m.senderRole}`}>{m.senderRole}</span>
+                          <span className="badge">#{m.seq}</span>
+                          <time className="msg-time">
+                            {new Date(m.createdAt).toLocaleTimeString()}
+                          </time>
+                        </header>
+                        <div className="msg-bubble">
+                          <div className="msg-content">
+                            {renderContentWithMentions(m.content, memberNameSet)}
+                          </div>
+                        </div>
+                        {(readers.length > 0 || isSelf) && (
+                          <footer className="msg-receipts">
+                            {readers.length > 0 ? (
+                              <span
+                                className="receipt-read"
+                                title={readers
+                                  .map(
+                                    (r) =>
+                                      `${r.memberName} (${new Date(r.updatedAt).toLocaleTimeString()})`,
+                                  )
+                                  .join("\n")}
+                              >
+                                ✓ 已读：{readers.map((r) => r.memberName).join("、")}
+                              </span>
+                            ) : (
+                              <span className="receipt-unread">未读</span>
+                            )}
+                          </footer>
+                        )}
                       </div>
-                      {(readers.length > 0 || isSelf) && (
-                        <footer className="msg-receipts">
-                          {readers.length > 0 ? (
-                            <span
-                              className="receipt-read"
-                              title={readers
-                                .map(
-                                  (r) =>
-                                    `${r.memberName} (${new Date(r.updatedAt).toLocaleTimeString()})`,
-                                )
-                                .join("\n")}
-                            >
-                              ✓ 已读：{readers.map((r) => r.memberName).join("、")}
-                            </span>
-                          ) : (
-                            <span className="receipt-unread">未读</span>
-                          )}
-                        </footer>
-                      )}
                     </article>
                   );
                 })
