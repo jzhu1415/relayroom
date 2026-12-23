@@ -6,11 +6,12 @@ import {
   type Member,
   type Message,
   type Platform,
+  type QuotaSnapshot,
   type ReadReceipt,
   type Task,
   type WsServerEvent,
 } from "@relayroom/shared";
-import { BookIcon, ChatIcon, KanbanIcon, MenuIcon, SendIcon } from "./components/Icons";
+import { BookIcon, ChatIcon, CloseIcon, KanbanIcon, MenuIcon, SendIcon } from "./components/Icons";
 import { KbView } from "./components/KbView";
 import { MemberAvatar, resolveMemberAvatar } from "./components/MemberAvatar";
 import { Sidebar } from "./components/Sidebar";
@@ -52,6 +53,7 @@ export function App() {
   const [actorId, setActorId] = useState<string | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [readReceipts, setReadReceipts] = useState<ReadReceipt[]>([]);
+  const [quotas, setQuotas] = useState<QuotaSnapshot[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [kbDocs, setKbDocs] = useState<KbSearchResult[]>([]);
@@ -63,6 +65,7 @@ export function App() {
   const [kbContent, setKbContent] = useState("");
   const [kbSaving, setKbSaving] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>("chat");
+  const [rightPanel, setRightPanel] = useState<"tasks" | "kb" | null>(null);
   const [draft, setDraft] = useState("");
   const [connState, setConnState] = useState<ConnectionState>("disconnected");
   const [error, setError] = useState<string | null>(null);
@@ -124,6 +127,7 @@ export function App() {
         room: { id: string; name: string };
         members: Member[];
         readReceipts?: ReadReceipt[];
+        quotas?: QuotaSnapshot[];
         actor?: { id: string };
       };
       const msgData = (await msgRes.json()) as { messages: Message[] };
@@ -138,6 +142,7 @@ export function App() {
       setActorId(roomData.actor?.id ?? null);
       setMembers(roomData.members);
       setReadReceipts(roomData.readReceipts ?? []);
+      setQuotas(roomData.quotas ?? []);
       setMessages(msgData.messages);
       setTasks(taskData.tasks);
       setKbDocs(kbData.documents);
@@ -208,6 +213,17 @@ export function App() {
               const next = [...prev];
               next[idx] = data.receipt;
               return next;
+            });
+          } else if (data.type === "quota.updated") {
+            setQuotas((prev) => {
+              const filtered = prev.filter(
+                (q) =>
+                  !(
+                    q.memberId === data.quota.memberId &&
+                    q.platform === data.quota.platform
+                  ),
+              );
+              return [data.quota, ...filtered];
             });
           } else if (data.type === "error") {
             setError(data.message);
@@ -569,18 +585,62 @@ export function App() {
     }
   };
 
+  const handleUpdateQuota = async (
+    platform: "codex" | "antigravity",
+    remainingPct: number,
+  ) => {
+    if (!token) return;
+    setError(null);
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/quotas`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          platform,
+          usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
+          remainingPct,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        quota?: QuotaSnapshot;
+        message?: string;
+      };
+      if (!res.ok || !body.quota) {
+        throw new Error(body.message ?? `Update quota failed (${res.status})`);
+      }
+      setQuotas((prev) => {
+        const filtered = prev.filter(
+          (q) =>
+            !(
+              q.memberId === body.quota!.memberId &&
+              q.platform === body.quota!.platform
+            ),
+        );
+        return [body.quota!, ...filtered];
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update quota");
+    }
+  };
+
   const insertMention = (name: string) => {
     setActiveTab("chat");
     setDraft((prev) => (prev ? `${prev} @${name} ` : `@${name} `));
   };
 
+  const isRightSidebarOpen = activeTab === "chat" && rightPanel !== null;
+
   return (
-    <div className="layout">
+    <div className={`layout ${isRightSidebarOpen ? "with-right-sidebar" : ""}`}>
       <Sidebar
         roomName={roomName}
         roomId={roomId}
         members={members}
         receiptByMemberId={receiptByMemberId}
+        quotas={quotas}
         token={token}
         issuedToken={issuedToken}
         newMemberName={newMemberName}
@@ -590,6 +650,7 @@ export function App() {
         onCreateMember={handleCreateMember}
         onRevokeMember={(memberId) => void handleRevokeMember(memberId)}
         onInsertMention={insertMention}
+        onUpdateQuota={handleUpdateQuota}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
@@ -618,8 +679,18 @@ export function App() {
               </button>
               <button
                 type="button"
-                className={`tab-btn ${activeTab === "tasks" ? "active" : ""}`}
-                onClick={() => setActiveTab("tasks")}
+                className={`tab-btn ${
+                  activeTab === "tasks" || (activeTab === "chat" && rightPanel === "tasks")
+                    ? "active"
+                    : ""
+                }`}
+                onClick={() => {
+                  if (activeTab === "chat") {
+                    setRightPanel((prev) => (prev === "tasks" ? null : "tasks"));
+                  } else {
+                    setActiveTab("tasks");
+                  }
+                }}
               >
                 <KanbanIcon size={15} />
                 <span>任务板</span>
@@ -627,14 +698,37 @@ export function App() {
               </button>
               <button
                 type="button"
-                className={`tab-btn ${activeTab === "kb" ? "active" : ""}`}
-                onClick={() => setActiveTab("kb")}
+                className={`tab-btn ${
+                  activeTab === "kb" || (activeTab === "chat" && rightPanel === "kb")
+                    ? "active"
+                    : ""
+                }`}
+                onClick={() => {
+                  if (activeTab === "chat") {
+                    setRightPanel((prev) => (prev === "kb" ? null : "kb"));
+                  } else {
+                    setActiveTab("kb");
+                  }
+                }}
               >
                 <BookIcon size={15} />
                 <span>知识库</span>
                 <span className="tab-count">{kbDocs.length}</span>
               </button>
             </div>
+
+            {activeTab !== "chat" && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setRightPanel(activeTab);
+                  setActiveTab("chat");
+                }}
+              >
+                停靠右侧栏
+              </button>
+            )}
 
             <div className="status-pill">
               <span className={`dot ${connState}`} />
@@ -817,6 +911,100 @@ export function App() {
           />
         )}
       </main>
+
+      {isRightSidebarOpen && (
+        <aside className="right-sidebar">
+          <header className="right-sidebar-header">
+            <div className="right-sidebar-tabs">
+              <button
+                type="button"
+                className={`tab-btn ${rightPanel === "tasks" ? "active" : ""}`}
+                onClick={() => setRightPanel("tasks")}
+              >
+                <KanbanIcon size={14} />
+                <span>任务板</span>
+                <span className="tab-count">{tasks.length}</span>
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${rightPanel === "kb" ? "active" : ""}`}
+                onClick={() => setRightPanel("kb")}
+              >
+                <BookIcon size={14} />
+                <span>知识库</span>
+                <span className="tab-count">{kbDocs.length}</span>
+              </button>
+            </div>
+            <div className="right-sidebar-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                title="展开为全屏视图"
+                onClick={() => {
+                  if (rightPanel) {
+                    setActiveTab(rightPanel);
+                    setRightPanel(null);
+                  }
+                }}
+              >
+                展开
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                title="关闭右侧栏"
+                onClick={() => setRightPanel(null)}
+              >
+                <CloseIcon size={17} />
+              </button>
+            </div>
+          </header>
+
+          <div className="right-sidebar-body">
+            {rightPanel === "tasks" ? (
+              <TasksView
+                docked
+                token={token}
+                tasks={tasks}
+                members={members}
+                memberById={memberById}
+                taskTitle={taskTitle}
+                taskDesc={taskDesc}
+                taskAssignee={taskAssignee}
+                onTaskTitleChange={setTaskTitle}
+                onTaskDescChange={setTaskDesc}
+                onTaskAssigneeChange={setTaskAssignee}
+                onCreateTask={handleCreateTask}
+                onApproveTask={handleApproveTask}
+                onUpdateTask={handleUpdateTask}
+              />
+            ) : (
+              <KbView
+                docked
+                kbDocs={kbDocs}
+                kbQuery={kbQuery}
+                selectedKbDoc={selectedKbDoc}
+                kbEditingId={kbEditingId}
+                kbTitle={kbTitle}
+                kbTagsInput={kbTagsInput}
+                kbContent={kbContent}
+                kbSaving={kbSaving}
+                onKbQueryChange={setKbQuery}
+                onSearchKb={loadKbList}
+                onOpenKbDoc={handleOpenKbDoc}
+                onStartNewKbDoc={startNewKbDoc}
+                onStartEditKbDoc={startEditKbDoc}
+                onCancelEditKbDoc={() => setKbEditingId(null)}
+                onClearSelectedKbDoc={() => setSelectedKbDoc(null)}
+                onKbTitleChange={setKbTitle}
+                onKbTagsInputChange={setKbTagsInput}
+                onKbContentChange={setKbContent}
+                onSaveKbDoc={handleSaveKbDoc}
+              />
+            )}
+          </div>
+        </aside>
+      )}
     </div>
   );
 }

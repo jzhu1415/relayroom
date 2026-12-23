@@ -28,6 +28,8 @@ type KbViewProps = {
   onKbTagsInputChange: (v: string) => void;
   onKbContentChange: (v: string) => void;
   onSaveKbDoc: (e: React.FormEvent) => Promise<void>;
+  docked?: boolean;
+  onClearSelectedKbDoc?: () => void;
 };
 
 function renderInlineMarkdown(text: string): ReactNode[] {
@@ -220,6 +222,8 @@ export function KbView({
   onKbTagsInputChange,
   onKbContentChange,
   onSaveKbDoc,
+  docked = false,
+  onClearSelectedKbDoc,
 }: KbViewProps) {
   const [selectedTag, setSelectedTag] = useState<string>("all");
   const [rawMode, setRawMode] = useState(false);
@@ -251,77 +255,86 @@ export function KbView({
     }
   };
 
+  const showDetailOnlyInDocked = docked && (Boolean(kbEditingId) || Boolean(selectedKbDoc));
+
   return (
-    <section className="kb-workspace">
-      <div className="workspace-toolbar">
-        <form
-          className="kb-search-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void onSearchKb(kbQuery);
-          }}
-        >
-          <div className="search-input-wrap" style={{ flex: 1 }}>
-            <SearchIcon size={15} className="search-icon" />
-            <input
-              className="input search-input"
-              value={kbQuery}
-              onChange={(e) => onKbQueryChange(e.target.value)}
-              placeholder="搜索知识库标题、正文或标签..."
-            />
-          </div>
-          <button className="btn btn-secondary" type="submit">
-            搜索
-          </button>
-          {kbQuery && (
-            <button
-              className="btn btn-secondary"
-              type="button"
-              onClick={() => {
-                onKbQueryChange("");
-                void onSearchKb("");
+    <section className={`kb-workspace ${docked ? "docked" : ""}`}>
+      {!showDetailOnlyInDocked && (
+        <>
+          <div className="workspace-toolbar">
+            <form
+              className="kb-search-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void onSearchKb(kbQuery);
               }}
             >
-              清空
-            </button>
+              <div className="search-input-wrap" style={{ flex: 1 }}>
+                <SearchIcon size={15} className="search-icon" />
+                <input
+                  className="input search-input"
+                  value={kbQuery}
+                  onChange={(e) => onKbQueryChange(e.target.value)}
+                  placeholder="搜索知识库标题、正文或标签..."
+                />
+              </div>
+              <button className="btn btn-secondary" type="submit">
+                搜索
+              </button>
+              {kbQuery && (
+                <button
+                  className="btn btn-secondary"
+                  type="button"
+                  onClick={() => {
+                    onKbQueryChange("");
+                    void onSearchKb("");
+                  }}
+                >
+                  清空
+                </button>
+              )}
+            </form>
+
+            <div className="toolbar-right">
+              {!docked && (
+                <span className="kb-security-pill" title="共享知识库对当前房间所有成员可读可写，仅作参考资料">
+                  房间共享 · 仅作参考
+                </span>
+              )}
+              <button className="btn" type="button" onClick={onStartNewKbDoc}>
+                <PlusIcon size={15} />
+                <span>新建文档</span>
+              </button>
+            </div>
+          </div>
+
+          {allTags.length > 0 && (
+            <div className="kb-tags-bar">
+              <button
+                type="button"
+                className={`tag-filter-chip ${selectedTag === "all" ? "active" : ""}`}
+                onClick={() => setSelectedTag("all")}
+              >
+                全部 ({kbDocs.length})
+              </button>
+              {allTags.map(([tag, count]) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`tag-filter-chip ${selectedTag === tag ? "active" : ""}`}
+                  onClick={() => setSelectedTag(selectedTag === tag ? "all" : tag)}
+                >
+                  #{tag} <span className="tag-count">{count}</span>
+                </button>
+              ))}
+            </div>
           )}
-        </form>
-
-        <div className="toolbar-right">
-          <span className="kb-security-pill" title="共享知识库对当前房间所有成员可读可写，仅作参考资料">
-            房间共享 · 仅作参考
-          </span>
-          <button className="btn" type="button" onClick={onStartNewKbDoc}>
-            <PlusIcon size={15} />
-            <span>新建文档</span>
-          </button>
-        </div>
-      </div>
-
-      {allTags.length > 0 && (
-        <div className="kb-tags-bar">
-          <button
-            type="button"
-            className={`tag-filter-chip ${selectedTag === "all" ? "active" : ""}`}
-            onClick={() => setSelectedTag("all")}
-          >
-            全部 ({kbDocs.length})
-          </button>
-          {allTags.map(([tag, count]) => (
-            <button
-              key={tag}
-              type="button"
-              className={`tag-filter-chip ${selectedTag === tag ? "active" : ""}`}
-              onClick={() => setSelectedTag(selectedTag === tag ? "all" : tag)}
-            >
-              #{tag} <span className="tag-count">{count}</span>
-            </button>
-          ))}
-        </div>
+        </>
       )}
 
-      <div className="kb-split">
-        <div className="kb-sidebar-list">
+      <div className={`kb-split ${docked ? "docked" : ""}`}>
+        {(!docked || !showDetailOnlyInDocked) && (
+          <div className="kb-sidebar-list">
           {visibleDocs.length === 0 ? (
             <div className="empty-state-card compact">
               <div className="empty-state-title">暂无知识库文档</div>
@@ -357,9 +370,25 @@ export function KbView({
               );
             })
           )}
-        </div>
+          </div>
+        )}
 
-        <div className="kb-detail-pane">
+        {(!docked || showDetailOnlyInDocked) && (
+          <div className="kb-detail-pane">
+            {docked && showDetailOnlyInDocked && (
+              <div className="kb-docked-backbar">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    onCancelEditKbDoc();
+                    onClearSelectedKbDoc?.();
+                  }}
+                >
+                  ← 返回文档列表
+                </button>
+              </div>
+            )}
           {kbEditingId ? (
             <form className="kb-editor-card" onSubmit={(e) => void onSaveKbDoc(e)}>
               <div className="kb-editor-header">
@@ -496,8 +525,9 @@ export function KbView({
               <div className="empty-state-title">选择一篇文档开始阅读</div>
               <p>从左侧列表选择知识库文档，或点击右上角「新建文档」记录团队规范与沉淀。</p>
             </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
     </section>
   );

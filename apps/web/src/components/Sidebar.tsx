@@ -1,6 +1,6 @@
 import { useState } from "react";
-import type { Member, Platform, ReadReceipt } from "@relayroom/shared";
-import { CheckIcon, CloseIcon, CopyIcon, HashIcon, PlusIcon } from "./Icons";
+import type { Member, Platform, QuotaSnapshot, ReadReceipt } from "@relayroom/shared";
+import { CheckIcon, CloseIcon, CopyIcon, EditIcon, HashIcon, PlusIcon } from "./Icons";
 import { MemberAvatar, resolveMemberAvatar } from "./MemberAvatar";
 
 type SidebarProps = {
@@ -8,6 +8,7 @@ type SidebarProps = {
   roomId: string;
   members: Member[];
   receiptByMemberId: Map<string, ReadReceipt>;
+  quotas: QuotaSnapshot[];
   token: string;
   issuedToken: { name: string; token: string } | null;
   newMemberName: string;
@@ -17,15 +18,26 @@ type SidebarProps = {
   onCreateMember: (e: React.FormEvent) => void;
   onRevokeMember: (memberId: string) => void;
   onInsertMention: (name: string) => void;
+  onUpdateQuota: (platform: "codex" | "antigravity", remainingPct: number) => Promise<void>;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 };
+
+const QUOTA_PLATFORMS: Array<{
+  platform: "codex" | "antigravity";
+  label: string;
+  avatar: string;
+}> = [
+  { platform: "codex", label: "Codex", avatar: "/avatars/codex.png" },
+  { platform: "antigravity", label: "Antigravity", avatar: "/avatars/antigravity.png" },
+];
 
 export function Sidebar({
   roomName,
   roomId,
   members,
   receiptByMemberId,
+  quotas,
   token,
   issuedToken,
   newMemberName,
@@ -35,11 +47,16 @@ export function Sidebar({
   onCreateMember,
   onRevokeMember,
   onInsertMention,
+  onUpdateQuota,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
   const [showAddForm, setShowAddForm] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [editingQuotaPlatform, setEditingQuotaPlatform] = useState<
+    "codex" | "antigravity" | null
+  >(null);
+  const [quotaInput, setQuotaInput] = useState("");
 
   const handleCopyToken = async (value: string) => {
     try {
@@ -49,6 +66,26 @@ export function Sidebar({
     } catch {
       // Ignore clipboard failures
     }
+  };
+
+  const getLatestQuota = (platform: "codex" | "antigravity") => {
+    const matches = quotas
+      .filter((q) => q.platform === platform)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return matches[0] ?? null;
+  };
+
+  const handleQuotaSubmit = async (
+    e: React.FormEvent,
+    platform: "codex" | "antigravity",
+  ) => {
+    e.preventDefault();
+    const num = Number(quotaInput);
+    if (!Number.isFinite(num)) return;
+    const clamped = Math.max(0, Math.min(100, Math.round(num)));
+    await onUpdateQuota(platform, clamped);
+    setEditingQuotaPlatform(null);
+    setQuotaInput("");
   };
 
   return (
@@ -238,6 +275,96 @@ export function Sidebar({
               })
             )}
           </ul>
+        </div>
+
+        <div className="quota-footer">
+          <div className="section-header">
+            <h2 className="section-title">剩余额度</h2>
+            <span className="quota-subtitle">Codex & Antigravity</span>
+          </div>
+
+          <div className="quota-list">
+            {QUOTA_PLATFORMS.map(({ platform, label, avatar }) => {
+              const snapshot = getLatestQuota(platform);
+              const pct = snapshot ? Math.round(snapshot.remainingPct) : null;
+              const tone =
+                pct === null ? "unknown" : pct >= 50 ? "high" : pct >= 20 ? "mid" : "low";
+              const isEditing = editingQuotaPlatform === platform;
+
+              return (
+                <div key={platform} className="quota-card">
+                  <div className="quota-card-top">
+                    <div className="quota-platform">
+                      <MemberAvatar name={label} avatarUrl={avatar} size="xs" />
+                      <span className="quota-platform-name">{label}</span>
+                    </div>
+                    <div className="quota-value-wrap">
+                      <span className={`quota-pct ${tone}`}>
+                        {pct !== null ? `${pct}%` : "未上报"}
+                      </span>
+                      {token && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="手动更新剩余额度"
+                          onClick={() => {
+                            if (isEditing) {
+                              setEditingQuotaPlatform(null);
+                            } else {
+                              setEditingQuotaPlatform(platform);
+                              setQuotaInput(pct !== null ? String(pct) : "100");
+                            }
+                          }}
+                        >
+                          <EditIcon size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="quota-bar-track">
+                    <div
+                      className={`quota-bar-fill ${tone}`}
+                      style={{ width: `${pct ?? 0}%` }}
+                    />
+                  </div>
+
+                  {isEditing ? (
+                    <form
+                      className="quota-edit-form"
+                      onSubmit={(e) => void handleQuotaSubmit(e, platform)}
+                    >
+                      <input
+                        className="input quota-edit-input"
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={quotaInput}
+                        onChange={(e) => setQuotaInput(e.target.value)}
+                        placeholder="0-100"
+                      />
+                      <button className="btn btn-sm" type="submit">
+                        保存
+                      </button>
+                    </form>
+                  ) : (
+                    snapshot && (
+                      <div className="quota-meta">
+                        <span>
+                          更新于{" "}
+                          {new Date(snapshot.updatedAt).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                        {snapshot.resetAt && <span>重置: {snapshot.resetAt}</span>}
+                      </div>
+                    )
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       </aside>
     </>

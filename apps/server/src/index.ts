@@ -9,6 +9,7 @@ import {
   CreateTaskInputSchema,
   MarkReadInputSchema,
   PostMessageInputSchema,
+  ReportQuotaInputSchema,
   SearchKbInputSchema,
   SetMemberAvatarInputSchema,
   TaskStatusSchema,
@@ -32,6 +33,7 @@ import {
   postMessage,
   readKbDocument,
   readMessages,
+  reportQuota,
   revokeMember,
   searchKbDocuments,
   setMemberAvatar,
@@ -280,6 +282,19 @@ export function createApp() {
     const limit = Number(c.req.query("limit") ?? "50");
     const logs = await listAuditLogs(c.env, roomId, limit);
     return c.json({ logs });
+  });
+
+  app.post("/api/rooms/:roomId/quotas", async (c) => {
+    const raw = await c.req.json().catch(() => null);
+    const parsed = ReportQuotaInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: "validation_error", message: "Invalid quota payload", issues: parsed.error.issues },
+        400,
+      );
+    }
+    const quota = await reportQuota(c.env, c.get("actor"), parsed.data);
+    return c.json({ quota });
   });
 
   app.get("/api/rooms/:roomId/kb", async (c) => {

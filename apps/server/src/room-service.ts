@@ -98,6 +98,30 @@ interface AuditLogRow {
   created_at: string;
 }
 
+interface QuotaRow {
+  id: string;
+  member_id: string;
+  platform: QuotaSnapshot["platform"];
+  used_pct: number;
+  remaining_pct: number;
+  reset_at: string | null;
+  source: QuotaSnapshot["source"];
+  updated_at: string;
+}
+
+function mapQuotaRow(row: QuotaRow): QuotaSnapshot {
+  return {
+    id: row.id,
+    memberId: row.member_id,
+    platform: row.platform,
+    usedPct: row.used_pct,
+    remainingPct: row.remaining_pct,
+    resetAt: row.reset_at,
+    source: row.source,
+    updatedAt: row.updated_at,
+  };
+}
+
 function mapMemberRow(row: MemberRow): Member {
   return {
     id: row.id,
@@ -388,7 +412,7 @@ function mapWakeStatusRow(row: WakeStatusRow): MemberWakeStatus {
 
 export async function getRoomWithMembers(env: Env, roomId: string) {
   const room = await assertRoomExists(env, roomId);
-  const [membersResult, receiptsResult, wakeStatusResult] = await Promise.all([
+  const [membersResult, receiptsResult, wakeStatusResult, quotasResult] = await Promise.all([
     env.DB.prepare(
       `SELECT id, room_id, name, role, platform, status, avatar_url, created_at, revoked_at
        FROM members
@@ -431,6 +455,21 @@ export async function getRoomWithMembers(env: Env, roomId: string) {
     )
       .bind(roomId)
       .all<WakeStatusRow>(),
+    env.DB.prepare(
+      `SELECT q.id, q.member_id, q.platform, q.used_pct, q.remaining_pct, q.reset_at, q.source, q.updated_at
+       FROM quotas q
+       JOIN members m ON m.id = q.member_id
+       WHERE m.room_id = ?1 AND m.status != 'revoked'
+         AND q.id = (
+           SELECT q2.id FROM quotas q2
+           WHERE q2.member_id = q.member_id AND q2.platform = q.platform
+           ORDER BY q2.updated_at DESC, q2.rowid DESC
+           LIMIT 1
+         )
+       ORDER BY q.updated_at DESC`,
+    )
+      .bind(roomId)
+      .all<QuotaRow>(),
   ]);
 
   return {
@@ -442,6 +481,7 @@ export async function getRoomWithMembers(env: Env, roomId: string) {
     members: (membersResult.results ?? []).map(mapMemberRow),
     readReceipts: (receiptsResult.results ?? []).map(mapReadReceiptRow),
     wakeStatuses: (wakeStatusResult.results ?? []).map(mapWakeStatusRow),
+    quotas: (quotasResult.results ?? []).map(mapQuotaRow),
   };
 }
 
@@ -1191,7 +1231,7 @@ export async function reportQuota(
     detail: { platform, usedPct: input.usedPct, remainingPct },
   });
 
-  return {
+  const quota: QuotaSnapshot = {
     id,
     memberId: actor.id,
     platform,
@@ -1201,6 +1241,13 @@ export async function reportQuota(
     source: "self_reported",
     updatedAt: now,
   };
+
+  await broadcastEvent(env, actor.roomId, {
+    type: "quota.updated",
+    quota,
+  });
+
+  return quota;
 }
 
 export async function listAuditLogs(

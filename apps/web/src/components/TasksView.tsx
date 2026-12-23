@@ -36,6 +36,7 @@ type TasksViewProps = {
       note?: string;
     },
   ) => Promise<void>;
+  docked?: boolean;
 };
 
 const STATUS_META: Record<
@@ -101,8 +102,10 @@ export function TasksView({
   onCreateTask,
   onApproveTask,
   onUpdateTask,
+  docked = false,
 }: TasksViewProps) {
   const [viewMode, setViewMode] = useState<"kanban" | "list">("kanban");
+  const effectiveViewMode = docked ? "list" : viewMode;
   const [statusFilter, setStatusFilter] = useState<TaskStatus | "all">("all");
   const [assigneeFilter, setAssigneeFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -132,7 +135,7 @@ export function TasksView({
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return tasks.filter((t) => {
-      if (viewMode === "list" && statusFilter !== "all" && t.status !== statusFilter) {
+      if (effectiveViewMode === "list" && statusFilter !== "all" && t.status !== statusFilter) {
         return false;
       }
       if (assigneeFilter === "__unassigned__" && t.assigneeId !== null) {
@@ -151,7 +154,7 @@ export function TasksView({
       }
       return true;
     });
-  }, [tasks, viewMode, statusFilter, assigneeFilter, searchQuery]);
+  }, [tasks, effectiveViewMode, statusFilter, assigneeFilter, searchQuery]);
 
   const tasksByStatus = useMemo(() => {
     const grouped: Record<TaskStatus, Task[]> = {
@@ -289,7 +292,7 @@ export function TasksView({
   };
 
   return (
-    <section className="tasks-workspace">
+    <section className={`tasks-workspace ${docked ? "docked" : ""}`}>
       <div className="workspace-toolbar">
         <div className="toolbar-left">
           <div className="search-input-wrap">
@@ -318,24 +321,26 @@ export function TasksView({
         </div>
 
         <div className="toolbar-right">
-          <div className="view-toggle">
-            <button
-              type="button"
-              className={`view-toggle-btn ${viewMode === "kanban" ? "active" : ""}`}
-              onClick={() => setViewMode("kanban")}
-            >
-              <KanbanIcon size={15} />
-              <span>看板</span>
-            </button>
-            <button
-              type="button"
-              className={`view-toggle-btn ${viewMode === "list" ? "active" : ""}`}
-              onClick={() => setViewMode("list")}
-            >
-              <ListIcon size={15} />
-              <span>列表</span>
-            </button>
-          </div>
+          {!docked && (
+            <div className="view-toggle">
+              <button
+                type="button"
+                className={`view-toggle-btn ${viewMode === "kanban" ? "active" : ""}`}
+                onClick={() => setViewMode("kanban")}
+              >
+                <KanbanIcon size={15} />
+                <span>看板</span>
+              </button>
+              <button
+                type="button"
+                className={`view-toggle-btn ${viewMode === "list" ? "active" : ""}`}
+                onClick={() => setViewMode("list")}
+              >
+                <ListIcon size={15} />
+                <span>列表</span>
+              </button>
+            </div>
+          )}
 
           {token && (
             <button
@@ -356,7 +361,7 @@ export function TasksView({
           className={`stat-chip ${statusFilter === "all" ? "active" : ""}`}
           onClick={() => {
             setStatusFilter("all");
-            if (viewMode === "kanban") setViewMode("list");
+            if (!docked && viewMode === "kanban") setViewMode("list");
           }}
         >
           <span>全部</span>
@@ -368,10 +373,10 @@ export function TasksView({
             <button
               key={status}
               type="button"
-              className={`stat-chip ${viewMode === "list" && statusFilter === status ? "active" : ""}`}
+              className={`stat-chip ${effectiveViewMode === "list" && statusFilter === status ? "active" : ""}`}
               onClick={() => {
                 setStatusFilter(status);
-                setViewMode("list");
+                if (!docked) setViewMode("list");
               }}
             >
               <span className={`status-dot ${info.colorClass}`} />
@@ -450,7 +455,7 @@ export function TasksView({
           <div className="empty-state-title">暂无任务</div>
           <p>点击右上角「新建任务」派发任务，或让群里的 Agent 主动认领协作。</p>
         </div>
-      ) : viewMode === "kanban" ? (
+      ) : effectiveViewMode === "kanban" ? (
         <div className="kanban-board">
           {COLUMN_ORDER.map((status) => {
             const colTasks = tasksByStatus[status];

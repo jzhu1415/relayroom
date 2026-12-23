@@ -245,6 +245,10 @@ export const WsServerEventSchema = z.discriminatedUnion("type", [
     receipt: ReadReceiptSchema,
   }),
   z.object({
+    type: z.literal("quota.updated"),
+    quota: QuotaSnapshotSchema,
+  }),
+  z.object({
     type: z.literal("pong"),
     ts: z.number(),
   }),
