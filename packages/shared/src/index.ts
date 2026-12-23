@@ -17,6 +17,24 @@ export type Platform = z.infer<typeof PlatformSchema>;
 export const MemberStatusSchema = z.enum(["active", "offline", "revoked"]);
 export type MemberStatus = z.infer<typeof MemberStatusSchema>;
 
+export const WakeStatusStateSchema = z.enum([
+  "idle",
+  "queued",
+  "sending",
+  "ok",
+  "failed",
+]);
+export type WakeStatusState = z.infer<typeof WakeStatusStateSchema>;
+
+export const MemberWakeStatusSchema = z.object({
+  memberId: z.string(),
+  configured: z.boolean(),
+  state: WakeStatusStateSchema,
+  lastError: z.string().nullable(),
+  updatedAt: z.string().nullable(),
+});
+export type MemberWakeStatus = z.infer<typeof MemberWakeStatusSchema>;
+
 export const MemberSchema = z.object({
   id: z.string(),
   roomId: z.string(),
@@ -58,6 +76,20 @@ export const PostMessageInputSchema = z.object({
   replyToId: z.string().trim().min(1).nullable().optional(),
 });
 export type PostMessageInput = z.infer<typeof PostMessageInputSchema>;
+
+export const ReadReceiptSchema = z.object({
+  roomId: z.string(),
+  memberId: z.string(),
+  memberName: z.string(),
+  lastReadSeq: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+});
+export type ReadReceipt = z.infer<typeof ReadReceiptSchema>;
+
+export const MarkReadInputSchema = z.object({
+  lastReadSeq: z.number().int().nonnegative(),
+});
+export type MarkReadInput = z.infer<typeof MarkReadInputSchema>;
 
 export const TaskStatusSchema = z.enum([
   "open",
@@ -194,6 +226,10 @@ export const WsServerEventSchema = z.discriminatedUnion("type", [
     memberId: z.string(),
   }),
   z.object({
+    type: z.literal("read.updated"),
+    receipt: ReadReceiptSchema,
+  }),
+  z.object({
     type: z.literal("pong"),
     ts: z.number(),
   }),
@@ -217,20 +253,198 @@ export const WsClientEventSchema = z.discriminatedUnion("type", [
 ]);
 export type WsClientEvent = z.infer<typeof WsClientEventSchema>;
 
+export interface MentionSegment {
+  text: string;
+  isMention: boolean;
+  name?: string;
+}
+
+const MENTION_LEADING_BOUNDARY = /[\s([{"'*（【「『《“‘，。、；：！？]/u;
+const MENTION_TRAILING_REJECT = /^[/.][\p{L}\p{N}_-]/u;
+const MENTION_TOKEN_REGEX = /@([\p{L}\p{N}_-]{1,64})/gu;
+
+function splitCodeSegments(
+  content: string,
+): Array<{ text: string; start: number; isCode: boolean }> {
+  const segments: Array<{ text: string; start: number; isCode: boolean }> = [];
+  let plainStart = 0;
+  let i = 0;
+
+  const pushPlain = (end: number) => {
+    if (end > plainStart) {
+      segments.push({
+        text: content.slice(plainStart, end),
+        start: plainStart,
+        isCode: false,
+      });
+    }
+  };
+
+  while (i < content.length) {
+    // Fenced code blocks starting at the beginning of a line (``` or ~~~)
+    if (i === 0 || content[i - 1] === "\n") {
+      const rest = content.slice(i);
+      const fenceMatch = /^( {0,3})(`{3,}|~{3,})/.exec(rest);
+      const fence = fenceMatch?.[2];
+      if (fenceMatch && fence) {
+        const fenceChar = fence[0];
+        const fenceLen = fence.length;
+        const firstNewline = content.indexOf("\n", i + fenceMatch[0].length);
+        let closeEnd = content.length;
+
+        if (firstNewline !== -1) {
+          let lineStart = firstNewline + 1;
+          while (lineStart < content.length) {
+            const nextNewline = content.indexOf("\n", lineStart);
+            const lineEnd = nextNewline === -1 ? content.length : nextNewline;
+            const line = content.slice(lineStart, lineEnd);
+            const closeRegex = new RegExp(
+              `^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`,
+            );
+            if (closeRegex.test(line)) {
+              closeEnd = nextNewline === -1 ? content.length : nextNewline + 1;
+              break;
+            }
+            if (nextNewline === -1) break;
+            lineStart = nextNewline + 1;
+          }
+        }
+
+        pushPlain(i);
+        segments.push({
+          text: content.slice(i, closeEnd),
+          start: i,
+          isCode: true,
+        });
+        i = closeEnd;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    // Inline code spans (supports single or multi-backtick delimiters)
+    if (content[i] === "`") {
+      let tickLen = 1;
+      while (i + tickLen < content.length && content[i + tickLen] === "`") {
+        tickLen++;
+      }
+
+      let search = i + tickLen;
+      let closeIdx = -1;
+      while (search < content.length) {
+        const idx = content.indexOf("`", search);
+        if (idx === -1) break;
+        let runLen = 1;
+        while (idx + runLen < content.length && content[idx + runLen] === "`") {
+          runLen++;
+        }
+        if (runLen === tickLen) {
+          closeIdx = idx;
+          break;
+        }
+        search = idx + runLen;
+      }
+
+      if (closeIdx !== -1) {
+        pushPlain(i);
+        const end = closeIdx + tickLen;
+        segments.push({
+          text: content.slice(i, end),
+          start: i,
+          isCode: true,
+        });
+        i = end;
+        plainStart = i;
+        continue;
+      }
+
+      i += tickLen;
+      continue;
+    }
+
+    i++;
+  }
+
+  pushPlain(content.length);
+  return segments;
+}
+
+/**
+ * Split message content into plain-text and valid @mention segments.
+ * Skips fenced code blocks, inline code spans, emails, URLs/paths,
+ * scoped packages (e.g. @scope/pkg), domains (e.g. @example.com), and @@foo.
+ * When knownNames is provided, only matches names in that set (case-insensitive).
+ */
+export function splitMessageMentions(
+  content: string,
+  knownNames?: ReadonlySet<string>,
+): MentionSegment[] {
+  const result: MentionSegment[] = [];
+  const normalizedKnown =
+    knownNames !== undefined
+      ? new Set(Array.from(knownNames, (name) => name.toLowerCase()))
+      : undefined;
+
+  const pushPlain = (text: string) => {
+    if (!text) return;
+    const last = result[result.length - 1];
+    if (last && !last.isMention) {
+      last.text += text;
+    } else {
+      result.push({ text, isMention: false });
+    }
+  };
+
+  for (const segment of splitCodeSegments(content)) {
+    if (segment.isCode) {
+      pushPlain(segment.text);
+      continue;
+    }
+
+    const regex = new RegExp(MENTION_TOKEN_REGEX.source, "gu");
+    let cursor = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = regex.exec(segment.text)) !== null) {
+      const full = match[0];
+      const name = match[1];
+      if (!name) continue;
+      const globalStart = segment.start + match.index;
+      const globalEnd = globalStart + full.length;
+      const prevChar = globalStart > 0 ? content[globalStart - 1] : undefined;
+
+      const hasValidLead =
+        prevChar === undefined || MENTION_LEADING_BOUNDARY.test(prevChar);
+      const hasValidTrail = !MENTION_TRAILING_REJECT.test(
+        content.slice(globalEnd),
+      );
+      const matchesKnown =
+        normalizedKnown === undefined || normalizedKnown.has(name.toLowerCase());
+
+      if (hasValidLead && hasValidTrail && matchesKnown) {
+        pushPlain(segment.text.slice(cursor, match.index));
+        result.push({ text: full, isMention: true, name });
+        cursor = match.index + full.length;
+      }
+    }
+
+    pushPlain(segment.text.slice(cursor));
+  }
+
+  return result;
+}
+
 /**
  * Extract unique @mentions from message content.
  * Supports @name with letters, digits, underscores, hyphens, and CJK characters.
  */
 export function extractMentions(content: string): string[] {
-  const regex = /(?:^|[\s(])@([\p{L}\p{N}_-]{1,64})/gu;
   const seen = new Set<string>();
   const result: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(content)) !== null) {
-    const name = match[1];
-    if (name && !seen.has(name)) {
-      seen.add(name);
-      result.push(name);
+  for (const segment of splitMessageMentions(content)) {
+    if (segment.isMention && segment.name && !seen.has(segment.name)) {
+      seen.add(segment.name);
+      result.push(segment.name);
     }
   }
   return result;

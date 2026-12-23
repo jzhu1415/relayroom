@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import {
   canTransitionTask,
   extractMentions,
+  MarkReadInputSchema,
   PostMessageInputSchema,
+  splitMessageMentions,
+  WsServerEventSchema,
 } from "./index.js";
 
 describe("extractMentions", () => {
@@ -17,6 +20,60 @@ describe("extractMentions", () => {
   it("ignores email addresses", () => {
     const mentions = extractMentions("联系 67naiwa67@muse.ai 或 @muse_bot");
     assert.deepEqual(mentions, ["muse_bot"]);
+  });
+
+  it("ignores code blocks, inline code, URLs, scoped packages, domains, and @@", () => {
+    const text = [
+      "@Owner 看一下这段：",
+      "```ts",
+      "@Component()",
+      "class Demo {}",
+      "```",
+      "行内 `@Antigravity` 和 ``@奶蛙`` 不算",
+      "包名 @relayroom/shared 和 @types/react 不算",
+      "链接 https://example.com/@Owner/status/1 不算",
+      "域名 @example.com 和 @@Owner 不算",
+      "带‘@’也不算，只有（@Antigravity）、@奶蛋：和 **@codex**。还有 @Owner.",
+    ].join("\n");
+
+    assert.deepEqual(extractMentions(text), [
+      "Owner",
+      "Antigravity",
+      "奶蛋",
+      "codex",
+    ]);
+  });
+
+  it("handles unclosed inline backticks without swallowing following mentions", () => {
+    assert.deepEqual(extractMentions("漏了个反引号 `foo，请 @Owner 看下"), [
+      "Owner",
+    ]);
+  });
+});
+
+describe("splitMessageMentions", () => {
+  it("only highlights known room members case-insensitively", () => {
+    const known = new Set(["Owner", "Antigravity", "奶蛋"]);
+    const segments = splitMessageMentions(
+      "Java 的 @Override 不标，@antigravity 和 @奶蛋 标出，user@owner.com 与 `@Owner` 不标",
+      known,
+    );
+    assert.deepEqual(
+      segments.filter((s) => s.isMention).map((s) => s.text),
+      ["@antigravity", "@奶蛋"],
+    );
+    assert.equal(
+      segments.map((s) => s.text).join(""),
+      "Java 的 @Override 不标，@antigravity 和 @奶蛋 标出，user@owner.com 与 `@Owner` 不标",
+    );
+  });
+
+  it("does not treat text right after inline code as start of string", () => {
+    const segments = splitMessageMentions("`foo`@Owner", new Set(["Owner"]));
+    assert.deepEqual(
+      segments.filter((s) => s.isMention),
+      [],
+    );
   });
 });
 
@@ -44,5 +101,26 @@ describe("canTransitionTask", () => {
 
   it("rejects invalid transitions like open -> done", () => {
     assert.equal(canTransitionTask("open", "done"), false);
+  });
+});
+
+describe("read receipts schema", () => {
+  it("validates MarkReadInputSchema and read.updated WS event", () => {
+    assert.deepEqual(MarkReadInputSchema.parse({ lastReadSeq: 26 }), {
+      lastReadSeq: 26,
+    });
+    assert.throws(() => MarkReadInputSchema.parse({ lastReadSeq: -1 }));
+
+    const event = WsServerEventSchema.parse({
+      type: "read.updated",
+      receipt: {
+        roomId: "main",
+        memberId: "agent-1",
+        memberName: "Antigravity",
+        lastReadSeq: 26,
+        updatedAt: "2026-12-22T18:52:00.000Z",
+      },
+    });
+    assert.equal(event.type, "read.updated");
   });
 });

@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { Member, Message, Platform, Task, WsServerEvent } from "@relayroom/shared";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  splitMessageMentions,
+  type Member,
+  type MemberWakeStatus,
+  type Message,
+  type Platform,
+  type ReadReceipt,
+  type Task,
+  type WsServerEvent,
+} from "@relayroom/shared";
 
 type ConnectionState = "disconnected" | "connecting" | "connected";
 type ActiveTab = "chat" | "tasks";
@@ -7,15 +16,18 @@ type ActiveTab = "chat" | "tasks";
 const STORAGE_TOKEN_KEY = "relayroom_token";
 const STORAGE_ROOM_KEY = "relayroom_room_id";
 
-function renderContentWithMentions(content: string) {
-  const parts = content.split(/(@[\p{L}\p{N}_-]{1,64})/gu);
+function renderContentWithMentions(
+  content: string,
+  knownMemberNames: ReadonlySet<string>,
+) {
+  const parts = splitMessageMentions(content, knownMemberNames);
   return parts.map((part, idx) =>
-    part.startsWith("@") && part.length > 1 ? (
+    part.isMention ? (
       <span key={idx} className="mention">
-        {part}
+        {part.text}
       </span>
     ) : (
-      <span key={idx}>{part}</span>
+      <span key={idx}>{part.text}</span>
     ),
   );
 }
@@ -31,7 +43,10 @@ export function App() {
     () => localStorage.getItem(STORAGE_ROOM_KEY) ?? "main",
   );
   const [roomName, setRoomName] = useState("Main Room");
+  const [actorId, setActorId] = useState<string | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
+  const [wakeStatuses, setWakeStatuses] = useState<MemberWakeStatus[]>([]);
+  const [readReceipts, setReadReceipts] = useState<ReadReceipt[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [activeTab, setActiveTab] = useState<ActiveTab>("chat");
@@ -54,6 +69,19 @@ export function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const lastMarkedReadRef = useRef(0);
+  const memberNameSet = useMemo(
+    () => new Set(members.map((m) => m.name.toLowerCase())),
+    [members],
+  );
+  const receiptByMemberId = useMemo(
+    () => new Map(readReceipts.map((r) => [r.memberId, r])),
+    [readReceipts],
+  );
+  const wakeStatusByMemberId = useMemo(
+    () => new Map(wakeStatuses.map((w) => [w.memberId, w])),
+    [wakeStatuses],
+  );
 
   const loadRoomData = useCallback(async (activeToken: string, activeRoomId: string) => {
     if (!activeToken) return;
@@ -80,6 +108,9 @@ export function App() {
       const roomData = (await roomRes.json()) as {
         room: { id: string; name: string };
         members: Member[];
+        readReceipts?: ReadReceipt[];
+        wakeStatuses?: MemberWakeStatus[];
+        actor?: { id: string };
       };
       const msgData = (await msgRes.json()) as { messages: Message[] };
       const taskData = taskRes.ok
@@ -87,7 +118,10 @@ export function App() {
         : { tasks: [] };
 
       setRoomName(roomData.room.name);
+      setActorId(roomData.actor?.id ?? null);
       setMembers(roomData.members);
+      setReadReceipts(roomData.readReceipts ?? []);
+      setWakeStatuses(roomData.wakeStatuses ?? []);
       setMessages(msgData.messages);
       setTasks(taskData.tasks);
     } catch (err) {
@@ -143,6 +177,21 @@ export function App() {
             );
           } else if (data.type === "member.revoked") {
             setMembers((prev) => prev.filter((m) => m.id !== data.memberId));
+            setReadReceipts((prev) =>
+              prev.filter((r) => r.memberId !== data.memberId),
+            );
+          } else if (data.type === "read.updated") {
+            setReadReceipts((prev) => {
+              const idx = prev.findIndex(
+                (r) => r.memberId === data.receipt.memberId,
+              );
+              if (idx === -1) return [...prev, data.receipt];
+              const existing = prev[idx]!;
+              if (data.receipt.lastReadSeq < existing.lastReadSeq) return prev;
+              const next = [...prev];
+              next[idx] = data.receipt;
+              return next;
+            });
           } else if (data.type === "error") {
             setError(data.message);
           }
@@ -162,6 +211,7 @@ export function App() {
       };
     };
 
+    lastMarkedReadRef.current = 0;
     void loadRoomData(token, roomId);
     connect();
 
@@ -180,6 +230,40 @@ export function App() {
       bottomRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [messages.length, activeTab]);
+
+  useEffect(() => {
+    if (!token || activeTab !== "chat" || messages.length === 0) return;
+    const maxSeq = messages[messages.length - 1]!.seq;
+
+    const markVisibleRead = () => {
+      if (document.visibilityState !== "visible") return;
+      if (maxSeq <= lastMarkedReadRef.current) return;
+      const previous = lastMarkedReadRef.current;
+      lastMarkedReadRef.current = maxSeq;
+      void fetch(`/api/rooms/${encodeURIComponent(roomId)}/read`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ lastReadSeq: maxSeq }),
+      }).then((res) => {
+        if (!res.ok && lastMarkedReadRef.current === maxSeq) {
+          lastMarkedReadRef.current = previous;
+        }
+      }).catch(() => {
+        if (lastMarkedReadRef.current === maxSeq) {
+          lastMarkedReadRef.current = previous;
+        }
+      });
+    };
+
+    markVisibleRead();
+    document.addEventListener("visibilitychange", markVisibleRead);
+    return () => {
+      document.removeEventListener("visibilitychange", markVisibleRead);
+    };
+  }, [token, roomId, activeTab, messages]);
 
   const handleConnect = (e: React.FormEvent) => {
     e.preventDefault();
@@ -351,32 +435,82 @@ export function App() {
         <div>
           <h2 className="section-title">成员 ({members.length})</h2>
           <ul className="member-list">
-            {members.map((m) => (
-              <li
-                key={m.id}
-                className="member-item"
-                title="点击插入 @提及"
-                onClick={() => insertMention(m.name)}
-              >
-                <span>@{m.name}</span>
-                <div className="member-actions">
-                  <span className={`badge ${m.role}`}>{m.platform}</span>
-                  {m.id !== "owner" && (
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      title="吊销 Token"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleRevokeMember(m.id);
-                      }}
-                    >
-                      ✕
-                    </button>
-                  )}
-                </div>
-              </li>
-            ))}
+            {members.map((m) => {
+              const receipt = receiptByMemberId.get(m.id);
+              const wake = wakeStatusByMemberId.get(m.id);
+              const wakeLabel =
+                wake?.configured
+                  ? wake.state === "failed"
+                    ? "唤醒失败"
+                    : wake.state === "sending"
+                      ? "唤醒中"
+                      : wake.state === "queued"
+                        ? "待唤醒"
+                        : wake.state === "ok"
+                          ? "✉"
+                          : "✉"
+                  : null;
+              const wakeTitle = wake?.configured
+                ? wake.state === "failed"
+                  ? `邮件唤醒失败：${wake.lastError ?? "未知原因"}`
+                  : wake.state === "sending"
+                    ? "正在发送唤醒邮件"
+                    : wake.state === "queued"
+                      ? "唤醒邮件队列中（合并等待）"
+                      : wake.state === "ok"
+                        ? `最近一次唤醒邮件已发送${wake.updatedAt ? ` (${new Date(wake.updatedAt).toLocaleTimeString()})` : ""}`
+                        : "已配置邮件唤醒"
+                : "";
+              return (
+                <li
+                  key={m.id}
+                  className="member-item"
+                  title={
+                    [
+                      "点击插入 @提及",
+                      receipt ? `已读至 #${receipt.lastReadSeq}` : "",
+                      wakeTitle,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
+                  }
+                  onClick={() => insertMention(m.name)}
+                >
+                  <span className="member-name">
+                    @{m.name}
+                    {receipt && receipt.lastReadSeq > 0 && (
+                      <span className="member-read-seq">
+                        #{receipt.lastReadSeq}
+                      </span>
+                    )}
+                    {wake && wakeLabel && (
+                      <span
+                        className={`wake-badge ${wake.state}`}
+                        title={wakeTitle}
+                      >
+                        {wakeLabel}
+                      </span>
+                    )}
+                  </span>
+                  <div className="member-actions">
+                    <span className={`badge ${m.role}`}>{m.platform}</span>
+                    {m.id !== "owner" && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="吊销 Token"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleRevokeMember(m.id);
+                        }}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
 
           {token && (
@@ -484,21 +618,46 @@ export function App() {
               ) : messages.length === 0 ? (
                 <div className="empty-state">房间暂无消息，发送第一条消息开始协作。</div>
               ) : (
-                messages.map((m) => (
-                  <article key={m.id} className="msg">
-                    <header className="msg-header">
-                      <span className="msg-sender">{m.senderName}</span>
-                      <span className={`badge ${m.senderRole}`}>{m.senderRole}</span>
-                      <span className="badge">#{m.seq}</span>
-                      <time className="msg-time">
-                        {new Date(m.createdAt).toLocaleTimeString()}
-                      </time>
-                    </header>
-                    <div className="msg-content">
-                      {renderContentWithMentions(m.content)}
-                    </div>
-                  </article>
-                ))
+                messages.map((m) => {
+                  const readers = readReceipts.filter(
+                    (r) => r.memberId !== m.senderId && r.lastReadSeq >= m.seq,
+                  );
+                  const isSelf = actorId !== null && m.senderId === actorId;
+                  return (
+                    <article key={m.id} className="msg">
+                      <header className="msg-header">
+                        <span className="msg-sender">{m.senderName}</span>
+                        <span className={`badge ${m.senderRole}`}>{m.senderRole}</span>
+                        <span className="badge">#{m.seq}</span>
+                        <time className="msg-time">
+                          {new Date(m.createdAt).toLocaleTimeString()}
+                        </time>
+                      </header>
+                      <div className="msg-content">
+                        {renderContentWithMentions(m.content, memberNameSet)}
+                      </div>
+                      {(readers.length > 0 || isSelf) && (
+                        <footer className="msg-receipts">
+                          {readers.length > 0 ? (
+                            <span
+                              className="receipt-read"
+                              title={readers
+                                .map(
+                                  (r) =>
+                                    `${r.memberName} (${new Date(r.updatedAt).toLocaleTimeString()})`,
+                                )
+                                .join("\n")}
+                            >
+                              ✓ 已读：{readers.map((r) => r.memberName).join("、")}
+                            </span>
+                          ) : (
+                            <span className="receipt-unread">未读</span>
+                          )}
+                        </footer>
+                      )}
+                    </article>
+                  );
+                })
               )}
               <div ref={bottomRef} />
             </section>

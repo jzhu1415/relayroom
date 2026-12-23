@@ -8,9 +8,11 @@ import {
   type CreateMemberInput,
   type CreateTaskInput,
   type Member,
+  type MemberWakeStatus,
   type Message,
   type PostMessageInput,
   type QuotaSnapshot,
+  type ReadReceipt,
   type ReportQuotaInput,
   type Task,
   type TaskStatus,
@@ -219,16 +221,210 @@ export async function writeAuditLog(
     .run();
 }
 
-export async function getRoomWithMembers(env: Env, roomId: string) {
-  const room = await assertRoomExists(env, roomId);
-  const membersResult = await env.DB.prepare(
-    `SELECT id, room_id, name, role, platform, status, created_at, revoked_at
-     FROM members
-     WHERE room_id = ?1 AND status != 'revoked'
-     ORDER BY created_at ASC`,
+interface ReadReceiptRow {
+  room_id: string;
+  member_id: string;
+  member_name: string;
+  last_read_seq: number;
+  updated_at: string;
+}
+
+function mapReadReceiptRow(row: ReadReceiptRow): ReadReceipt {
+  return {
+    roomId: row.room_id,
+    memberId: row.member_id,
+    memberName: row.member_name,
+    lastReadSeq: row.last_read_seq,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function listReadReceipts(
+  env: Env,
+  roomId: string,
+): Promise<ReadReceipt[]> {
+  await assertRoomExists(env, roomId);
+  const result = await env.DB.prepare(
+    `SELECT r.room_id, r.member_id, m.name AS member_name, r.last_read_seq, r.updated_at
+     FROM read_receipts r
+     JOIN members m ON m.id = r.member_id
+     WHERE r.room_id = ?1 AND m.status != 'revoked'
+     ORDER BY m.created_at ASC`,
   )
     .bind(roomId)
-    .all<MemberRow>();
+    .all<ReadReceiptRow>();
+
+  return (result.results ?? []).map(mapReadReceiptRow);
+}
+
+export async function markRead(
+  env: Env,
+  roomId: string,
+  actor: AuthActor,
+  lastReadSeq: number,
+): Promise<ReadReceipt | null> {
+  await assertRoomExists(env, roomId);
+  const seq = Math.max(0, Math.trunc(lastReadSeq));
+  const now = new Date().toISOString();
+
+  const updateRes = await env.DB.prepare(
+    `INSERT INTO read_receipts (room_id, member_id, last_read_seq, updated_at)
+     SELECT ?1, m.id, MIN(?3, COALESCE((SELECT MAX(seq) FROM messages WHERE room_id = ?1), 0)), ?4
+     FROM members m
+     WHERE m.id = ?2 AND m.room_id = ?1 AND m.status != 'revoked'
+     ON CONFLICT(room_id, member_id) DO UPDATE SET
+       last_read_seq = excluded.last_read_seq,
+       updated_at = excluded.updated_at
+     WHERE excluded.last_read_seq > read_receipts.last_read_seq`,
+  )
+    .bind(roomId, actor.id, seq, now)
+    .run();
+
+  const row = await env.DB.prepare(
+    `SELECT r.room_id, r.member_id, m.name AS member_name, r.last_read_seq, r.updated_at
+     FROM read_receipts r
+     JOIN members m ON m.id = r.member_id
+     WHERE r.room_id = ?1 AND r.member_id = ?2 AND m.status != 'revoked'
+     LIMIT 1`,
+  )
+    .bind(roomId, actor.id)
+    .first<ReadReceiptRow>();
+
+  if (!row) return null;
+  const receipt = mapReadReceiptRow(row);
+  if ((updateRes.meta?.changes ?? 0) > 0) {
+    await broadcastEvent(env, roomId, { type: "read.updated", receipt });
+  }
+  return receipt;
+}
+
+interface WakeStatusRow {
+  member_id: string;
+  configured: number;
+  active_state: "queued" | "sending" | null;
+  last_sent_at: string | null;
+  last_error_json: string | null;
+  last_error_at: string | null;
+}
+
+function mapWakeStatusRow(row: WakeStatusRow): MemberWakeStatus {
+  const configured = row.configured === 1;
+  if (!configured) {
+    return {
+      memberId: row.member_id,
+      configured: false,
+      state: "idle",
+      lastError: null,
+      updatedAt: null,
+    };
+  }
+  if (row.active_state === "sending" || row.active_state === "queued") {
+    return {
+      memberId: row.member_id,
+      configured: true,
+      state: row.active_state,
+      lastError: null,
+      updatedAt: row.last_error_at ?? row.last_sent_at ?? null,
+    };
+  }
+
+  let lastError: string | null = null;
+  if (row.last_error_json) {
+    try {
+      const parsed = JSON.parse(row.last_error_json) as {
+        reason?: unknown;
+        error?: unknown;
+        failure?: unknown;
+      };
+      if (typeof parsed.reason === "string" && parsed.reason) {
+        lastError = parsed.reason;
+      } else if (typeof parsed.error === "string" && parsed.error) {
+        lastError = parsed.error;
+      } else if (parsed.failure !== undefined) {
+        lastError = String(parsed.failure);
+      }
+    } catch {
+      lastError = "发送失败";
+    }
+  }
+
+  const errorIsLatest =
+    row.last_error_at !== null &&
+    (row.last_sent_at === null || row.last_error_at >= row.last_sent_at);
+
+  if (errorIsLatest) {
+    return {
+      memberId: row.member_id,
+      configured: true,
+      state: "failed",
+      lastError,
+      updatedAt: row.last_error_at,
+    };
+  }
+  if (row.last_sent_at !== null) {
+    return {
+      memberId: row.member_id,
+      configured: true,
+      state: "ok",
+      lastError: null,
+      updatedAt: row.last_sent_at,
+    };
+  }
+  return {
+    memberId: row.member_id,
+    configured: true,
+    state: "idle",
+    lastError: null,
+    updatedAt: null,
+  };
+}
+
+export async function getRoomWithMembers(env: Env, roomId: string) {
+  const room = await assertRoomExists(env, roomId);
+  const [membersResult, receiptsResult, wakeStatusResult] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, room_id, name, role, platform, status, created_at, revoked_at
+       FROM members
+       WHERE room_id = ?1 AND status != 'revoked'
+       ORDER BY created_at ASC`,
+    )
+      .bind(roomId)
+      .all<MemberRow>(),
+    env.DB.prepare(
+      `SELECT r.room_id, r.member_id, m.name AS member_name, r.last_read_seq, r.updated_at
+       FROM read_receipts r
+       JOIN members m ON m.id = r.member_id
+       WHERE r.room_id = ?1 AND m.status != 'revoked'
+       ORDER BY m.created_at ASC`,
+    )
+      .bind(roomId)
+      .all<ReadReceiptRow>(),
+    env.DB.prepare(
+      `SELECT
+         m.id AS member_id,
+         CASE WHEN m.wake_email IS NOT NULL THEN 1 ELSE 0 END AS configured,
+         (SELECT b.state FROM wake_email_batches b
+          WHERE b.member_id = m.id AND b.state IN ('queued', 'sending')
+          ORDER BY b.due_at ASC LIMIT 1) AS active_state,
+         (SELECT a.created_at FROM audit_logs a
+          WHERE a.room_id = m.room_id AND a.target_type = 'member' AND a.target_id = m.id
+            AND a.action = 'wake_email.sent'
+          ORDER BY a.created_at DESC LIMIT 1) AS last_sent_at,
+         (SELECT a.detail_json FROM audit_logs a
+          WHERE a.room_id = m.room_id AND a.target_type = 'member' AND a.target_id = m.id
+            AND a.action = 'wake_email.send_failed'
+          ORDER BY a.created_at DESC LIMIT 1) AS last_error_json,
+         (SELECT a.created_at FROM audit_logs a
+          WHERE a.room_id = m.room_id AND a.target_type = 'member' AND a.target_id = m.id
+            AND a.action = 'wake_email.send_failed'
+          ORDER BY a.created_at DESC LIMIT 1) AS last_error_at
+       FROM members m
+       WHERE m.room_id = ?1 AND m.status != 'revoked'
+       ORDER BY m.created_at ASC`,
+    )
+      .bind(roomId)
+      .all<WakeStatusRow>(),
+  ]);
 
   return {
     room: {
@@ -237,6 +433,8 @@ export async function getRoomWithMembers(env: Env, roomId: string) {
       createdAt: room.created_at,
     },
     members: (membersResult.results ?? []).map(mapMemberRow),
+    readReceipts: (receiptsResult.results ?? []).map(mapReadReceiptRow),
+    wakeStatuses: (wakeStatusResult.results ?? []).map(mapWakeStatusRow),
   };
 }
 

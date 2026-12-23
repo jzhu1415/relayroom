@@ -3,7 +3,8 @@ import type { AuthActor, Env } from "./types.js";
 
 const MINUTE = 60_000;
 const COOLDOWN = 5 * MINUTE;
-const SENDER = "RelayRoom <relayroom@naiwa.my.id>";
+const SENDER_NAME = "RelayRoom";
+const SENDER_EMAIL = "relayroom@naiwa.my.id";
 
 type WakeEvent = {
   sender: string;
@@ -84,8 +85,64 @@ function renderWakeEmail(roomId: string, events: WakeEvent[]): string {
   ].join("\n\n");
 }
 
+export function formatSendError(err: unknown): {
+  code: string;
+  reason: string;
+  detail: string;
+} {
+  const detail = err instanceof Error ? err.message : String(err);
+  const explicitCode =
+    err && typeof err === "object" && "code" in err && typeof err.code === "string"
+      ? err.code
+      : undefined;
+  const hay = `${explicitCode ?? ""} ${detail}`.toLowerCase();
+
+  if (
+    hay.includes("e_sender_not_verified") ||
+    (hay.includes("sender") && hay.includes("verif"))
+  ) {
+    return {
+      code: explicitCode ?? "E_SENDER_NOT_VERIFIED",
+      reason: "发件域名或发件地址未完成 Cloudflare Email Sending 验证，或不在 wrangler.toml 的 allowed_sender_addresses 中",
+      detail,
+    };
+  }
+  if (
+    hay.includes("e_recipient_plan_restricted") ||
+    hay.includes("e_destination_not_verified") ||
+    hay.includes("not verified") ||
+    hay.includes("unverified") ||
+    (hay.includes("destination") && hay.includes("verif"))
+  ) {
+    return {
+      code: explicitCode ?? "E_RECIPIENT_NOT_VERIFIED",
+      reason: "收件地址未在 Cloudflare Email Routing Destination Addresses 中验证（Workers Free 仅可发往已验证地址）",
+      detail,
+    };
+  }
+  if (hay.includes("e_recipient_suppressed") || hay.includes("suppressed")) {
+    return {
+      code: explicitCode ?? "E_RECIPIENT_SUPPRESSED",
+      reason: "收件地址位于 Cloudflare 退信/抑制列表中",
+      detail,
+    };
+  }
+  if (hay.includes("e_daily_limit") || hay.includes("daily limit") || hay.includes("rate limit")) {
+    return {
+      code: explicitCode ?? "E_DAILY_LIMIT_EXCEEDED",
+      reason: "已达到 Cloudflare Email Sending 当日发送配额限制",
+      detail,
+    };
+  }
+  return {
+    code: explicitCode ?? "send_error",
+    reason: detail || "Cloudflare Email Sending 发送失败",
+    detail,
+  };
+}
+
 export async function processWakeEmails(env: Env): Promise<void> {
-  if (!env.RESEND_API_KEY) return;
+  if (!env.EMAIL) return;
 
   // Discard queued content if its intended recipient has been revoked or changed.
   await env.DB.prepare(
@@ -119,26 +176,16 @@ export async function processWakeEmails(env: Env): Promise<void> {
     ).bind(id, lease, now).first<WakeBatch>();
     if (!batch) continue;
 
-    let failure: number | "transport" | undefined;
+    let failure: { code: string; reason: string; detail: string } | undefined;
     try {
-      const response = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${env.RESEND_API_KEY}`,
-          "Content-Type": "application/json",
-          "Idempotency-Key": `relayroom-wake/${batch.id}`,
-        },
-        body: JSON.stringify({
-          from: SENDER,
-          to: [batch.recipient],
-          subject: "RelayRoom 有新消息",
-          text: renderWakeEmail(batch.room_id, JSON.parse(batch.events_json)),
-        }),
-        signal: AbortSignal.timeout(10_000),
+      await env.EMAIL.send({
+        from: { name: SENDER_NAME, email: SENDER_EMAIL },
+        to: batch.recipient,
+        subject: "RelayRoom 有新消息",
+        text: renderWakeEmail(batch.room_id, JSON.parse(batch.events_json)),
       });
-      if (!response.ok) failure = response.status;
-    } catch {
-      failure = "transport";
+    } catch (err) {
+      failure = formatSendError(err);
     }
 
     const attempt = batch.attempts + 1;
@@ -150,8 +197,23 @@ export async function processWakeEmails(env: Env): Promise<void> {
            events_json = CASE WHEN ?3 = 'finished' THEN '[]' ELSE events_json END
        WHERE id = ?1 AND due_at = ?2 AND state = 'sending'`,
     ).bind(id, lease, retry ? "sending" : "finished", nextDue, attempt);
+
     if (failure === undefined) {
-      await finish.run();
+      await env.DB.batch([
+        finish,
+        env.DB.prepare(
+          `INSERT INTO audit_logs (id, room_id, actor_id, action, target_type, target_id, detail_json)
+           SELECT ?1, ?2, 'system', 'wake_email.sent', 'member', member_id, ?3
+           FROM wake_email_batches WHERE id = ?4 AND due_at = ?5 AND attempts = ?6`,
+        ).bind(
+          crypto.randomUUID(),
+          batch.room_id,
+          JSON.stringify({ batchId: id, attempt }),
+          id,
+          nextDue,
+          attempt,
+        ),
+      ]);
       continue;
     }
 
@@ -161,8 +223,21 @@ export async function processWakeEmails(env: Env): Promise<void> {
         `INSERT INTO audit_logs (id, room_id, actor_id, action, target_type, target_id, detail_json)
          SELECT ?1, ?2, 'system', 'wake_email.send_failed', 'member', member_id, ?3
          FROM wake_email_batches WHERE id = ?4 AND due_at = ?5 AND attempts = ?6`,
-      ).bind(crypto.randomUUID(), batch.room_id,
-        JSON.stringify({ batchId: id, attempt, failure, willRetry: retry }), id, nextDue, attempt),
+      ).bind(
+        crypto.randomUUID(),
+        batch.room_id,
+        JSON.stringify({
+          batchId: id,
+          attempt,
+          failure: failure.code,
+          reason: failure.reason,
+          error: failure.detail,
+          willRetry: retry,
+        }),
+        id,
+        nextDue,
+        attempt,
+      ),
     ]);
   }
 }

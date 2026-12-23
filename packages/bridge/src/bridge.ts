@@ -171,6 +171,7 @@ export class RelayRoomBridge {
     if (!self) return;
 
     if (event.type === "message.created" && shouldHandleMessage(event.message, self)) {
+      void this.markRead(event.message.seq);
       this.enqueue(() => this.processMention(event.message, self));
     } else if (
       event.type === "task.created" &&
@@ -188,6 +189,18 @@ export class RelayRoomBridge {
     this.queue = this.queue.then(job).catch((err) => {
       this.log(`[bridge job error] ${err instanceof Error ? err.message : String(err)}`);
     });
+  }
+
+  private async markRead(lastReadSeq: number): Promise<void> {
+    try {
+      await this.apiPost(`/api/rooms/${encodeURIComponent(this.config.roomId)}/read`, {
+        lastReadSeq,
+      });
+    } catch (err) {
+      this.log(
+        `[read receipt error] seq=#${lastReadSeq}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private async processMention(message: Message, self: BridgeActor): Promise<void> {

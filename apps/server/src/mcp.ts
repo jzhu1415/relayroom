@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   ClaimTaskInputSchema,
   CompleteTaskInputSchema,
+  MarkReadInputSchema,
   PostMessageInputSchema,
   ReportQuotaInputSchema,
   TaskStatusSchema,
@@ -15,6 +16,7 @@ import {
   completeTask,
   getRoomWithMembers,
   listTasks,
+  markRead,
   postMessage,
   readMessages,
   reportQuota,
@@ -80,6 +82,19 @@ const MCP_TOOLS: McpToolDef[] = [
         replyToId: { type: "string" },
       },
       required: ["content"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "room_mark_read",
+    description:
+      "Mark messages up to lastReadSeq as read so other room members can see you received them.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        lastReadSeq: { type: "integer", minimum: 0 },
+      },
+      required: ["lastReadSeq"],
       additionalProperties: false,
     },
   },
@@ -299,6 +314,9 @@ export function createMcpRouter() {
               messages.length > 0
                 ? messages[messages.length - 1]!.seq
                 : (parsed.afterSeq ?? 0);
+            if (messages.length > 0) {
+              await markRead(c.env, roomId, actor, lastSeq);
+            }
             return c.json(
               jsonRpcOk(
                 body.id,
@@ -319,6 +337,17 @@ export function createMcpRouter() {
             }).parse(args);
             const message = await postMessage(c.env, roomId, actor, parsed);
             return c.json(jsonRpcOk(body.id, toolSuccess({ message })));
+          }
+
+          case "room_mark_read": {
+            const parsed = MarkReadInputSchema.parse(args);
+            const receipt = await markRead(
+              c.env,
+              roomId,
+              actor,
+              parsed.lastReadSeq,
+            );
+            return c.json(jsonRpcOk(body.id, toolSuccess({ ok: true, receipt })));
           }
 
           case "task_list": {

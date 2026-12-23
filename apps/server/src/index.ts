@@ -7,6 +7,7 @@ import {
   CompleteTaskInputSchema,
   CreateMemberInputSchema,
   CreateTaskInputSchema,
+  MarkReadInputSchema,
   PostMessageInputSchema,
   TaskStatusSchema,
   UpdateTaskInputSchema,
@@ -22,7 +23,9 @@ import {
   createTask,
   getRoomWithMembers,
   listAuditLogs,
+  listReadReceipts,
   listTasks,
+  markRead,
   postMessage,
   readMessages,
   revokeMember,
@@ -137,6 +140,26 @@ export function createApp() {
     }
     const message = await postMessage(c.env, roomId, c.get("actor"), parsed.data);
     return c.json({ message }, 201);
+  });
+
+  app.get("/api/rooms/:roomId/reads", async (c) => {
+    const roomId = c.req.param("roomId");
+    const receipts = await listReadReceipts(c.env, roomId);
+    return c.json({ receipts });
+  });
+
+  app.post("/api/rooms/:roomId/read", async (c) => {
+    const roomId = c.req.param("roomId");
+    const raw = await c.req.json().catch(() => null);
+    const parsed = MarkReadInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: "validation_error", message: "Invalid read receipt payload", issues: parsed.error.issues },
+        400,
+      );
+    }
+    const receipt = await markRead(c.env, roomId, c.get("actor"), parsed.data.lastReadSeq);
+    return c.json({ ok: true, receipt });
   });
 
   app.get("/api/rooms/:roomId/tasks", async (c) => {

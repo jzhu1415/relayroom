@@ -3,8 +3,8 @@ import type { MemberRole, Platform } from "@relayroom/shared";
 export interface Env {
   DB: D1Database;
   ROOM_DO: DurableObjectNamespace;
+  EMAIL?: SendEmail;
   RELAYROOM_ADMIN_TOKEN?: string;
-  RESEND_API_KEY?: string;
   CORS_ORIGIN?: string;
 }
 
