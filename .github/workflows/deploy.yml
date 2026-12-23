@@ -37,7 +37,7 @@ jobs:
         run: test -f apps/web/dist/_worker.js
 
       - name: Apply D1 remote migrations
-        run: pnpm --filter @relayroom/server exec wrangler d1 migrations apply relayroom-db --remote --yes
+        run: pnpm --filter @relayroom/server exec wrangler d1 migrations apply relayroom-db --remote -y
 
       - name: Deploy Worker server
         run: pnpm --filter @relayroom/server deploy
