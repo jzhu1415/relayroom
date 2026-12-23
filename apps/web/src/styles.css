@@ -1898,6 +1898,30 @@ body,
   font-weight: 500;
 }
 
+.quota-windows {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.quota-window-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.quota-window-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.quota-window-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .quota-bar-track {
   height: 6px;
   border-radius: 999px;

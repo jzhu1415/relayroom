@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 
 export interface ProbedQuota {
   platform: "antigravity" | "codex";
+  window: "5h" | "weekly";
   usedPct: number;
   remainingPct: number;
   resetAt: string | null;
@@ -33,43 +34,55 @@ interface AgyUsageOutput {
   };
 }
 
-export function parseAgyUsageJson(raw: string): ProbedQuota | null {
+export function parseAgyUsageJson(raw: string): ProbedQuota[] {
   let parsed: AgyUsageOutput;
   try {
     parsed = JSON.parse(raw) as AgyUsageOutput;
   } catch {
-    return null;
+    return [];
   }
   const groups = parsed.command?.data?.groups;
-  if (!Array.isArray(groups)) return null;
+  if (!Array.isArray(groups)) return [];
 
-  let minRemaining = Infinity;
-  let limitingResetAt: string | null = null;
+  const byWindow = new Map<"5h" | "weekly", ProbedQuota>();
 
   for (const group of groups) {
     for (const bucket of group.buckets ?? []) {
       if (typeof bucket.remaining_fraction !== "number") continue;
-      const pct = Math.max(0, Math.min(100, Math.round(bucket.remaining_fraction * 100)));
-      if (pct < minRemaining) {
-        minRemaining = pct;
-        limitingResetAt = typeof bucket.reset_time === "string" ? bucket.reset_time : null;
+      const win: "5h" | "weekly" | null =
+        bucket.window === "5h"
+          ? "5h"
+          : bucket.window === "weekly"
+            ? "weekly"
+            : null;
+      if (!win) continue;
+
+      const remainingPct = Math.max(
+        0,
+        Math.min(100, Math.round(bucket.remaining_fraction * 100)),
+      );
+      const resetAt = typeof bucket.reset_time === "string" ? bucket.reset_time : null;
+
+      const existing = byWindow.get(win);
+      if (!existing || remainingPct < existing.remainingPct) {
+        byWindow.set(win, {
+          platform: "antigravity",
+          window: win,
+          remainingPct,
+          usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
+          resetAt,
+        });
       }
     }
   }
 
-  if (!Number.isFinite(minRemaining)) return null;
-  return {
-    platform: "antigravity",
-    remainingPct: minRemaining,
-    usedPct: Math.max(0, Math.min(100, 100 - minRemaining)),
-    resetAt: limitingResetAt,
-  };
+  return Array.from(byWindow.values());
 }
 
 export async function probeAntigravityQuota(
   commandPath = "agy",
   env?: Record<string, string>,
-): Promise<ProbedQuota | null> {
+): Promise<ProbedQuota[]> {
   const bin = commandPath.toLowerCase().includes("agy") ? commandPath : "agy";
   try {
     const { stdout } = await execFileAsync(bin, ["usage", "--json"], {
@@ -78,7 +91,7 @@ export async function probeAntigravityQuota(
     });
     return parseAgyUsageJson(stdout);
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -102,7 +115,7 @@ interface CodexTokenCountEvent {
 export function parseCodexSessionJsonl(
   raw: string,
   nowMs = Date.now(),
-): ProbedQuota | null {
+): ProbedQuota[] {
   const lines = raw.trim().split("\n");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
@@ -116,36 +129,31 @@ export function parseCodexSessionJsonl(
     const limits = parsed.payload?.rate_limits;
     if (!limits) continue;
 
-    const windows = [limits.primary, limits.secondary].filter(
-      (w): w is CodexRateLimitWindow => Boolean(w && typeof w.used_percent === "number"),
-    );
-    if (windows.length === 0) continue;
+    const results: ProbedQuota[] = [];
+    const entries: Array<["5h" | "weekly", CodexRateLimitWindow | null | undefined]> = [
+      ["5h", limits.primary],
+      ["weekly", limits.secondary],
+    ];
 
-    let minRemaining = Infinity;
-    let limitingResetAt: string | null = null;
-
-    for (const win of windows) {
+    for (const [win, data] of entries) {
+      if (!data || typeof data.used_percent !== "number") continue;
       const resetMs =
-        typeof win.resets_at === "number" ? win.resets_at * 1000 : null;
+        typeof data.resets_at === "number" ? data.resets_at * 1000 : null;
       const expired = resetMs !== null && resetMs <= nowMs;
-      const used = expired ? 0 : Math.max(0, Math.min(100, win.used_percent!));
-      const remaining = Math.round(100 - used);
-      if (remaining < minRemaining) {
-        minRemaining = remaining;
-        limitingResetAt =
-          !expired && resetMs !== null ? new Date(resetMs).toISOString() : null;
-      }
+      const used = expired ? 0 : Math.max(0, Math.min(100, data.used_percent));
+      const remainingPct = Math.round(100 - used);
+      results.push({
+        platform: "codex",
+        window: win,
+        remainingPct,
+        usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
+        resetAt: !expired && resetMs !== null ? new Date(resetMs).toISOString() : null,
+      });
     }
 
-    if (!Number.isFinite(minRemaining)) return null;
-    return {
-      platform: "codex",
-      remainingPct: minRemaining,
-      usedPct: Math.max(0, Math.min(100, 100 - minRemaining)),
-      resetAt: limitingResetAt,
-    };
+    if (results.length > 0) return results;
   }
-  return null;
+  return [];
 }
 
 async function findLatestCodexSessionFile(
@@ -161,7 +169,6 @@ async function findLatestCodexSessionFile(
     } catch {
       return;
     }
-    // Sort descending so newest year/month/day dirs are checked first
     entries.sort((a, b) => b.name.localeCompare(a.name));
     if (depth < 3) {
       for (const entry of entries) {
@@ -193,14 +200,14 @@ async function findLatestCodexSessionFile(
 
 export async function probeCodexQuota(
   sessionsRoot = join(homedir(), ".codex", "sessions"),
-): Promise<ProbedQuota | null> {
+): Promise<ProbedQuota[]> {
   const latestFile = await findLatestCodexSessionFile(sessionsRoot);
-  if (!latestFile) return null;
+  if (!latestFile) return [];
   try {
     const content = await readFile(latestFile, "utf8");
     return parseCodexSessionJsonl(content);
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -208,12 +215,12 @@ export async function probeLocalQuota(
   platform: string,
   commandPath: string,
   env?: Record<string, string>,
-): Promise<ProbedQuota | null> {
+): Promise<ProbedQuota[]> {
   if (platform === "antigravity") {
     return probeAntigravityQuota(commandPath, env);
   }
   if (platform === "codex") {
     return probeCodexQuota();
   }
-  return null;
+  return [];
 }

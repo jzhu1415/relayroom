@@ -102,6 +102,7 @@ interface QuotaRow {
   id: string;
   member_id: string;
   platform: QuotaSnapshot["platform"];
+  window: QuotaSnapshot["window"];
   used_pct: number;
   remaining_pct: number;
   reset_at: string | null;
@@ -114,6 +115,7 @@ function mapQuotaRow(row: QuotaRow): QuotaSnapshot {
     id: row.id,
     memberId: row.member_id,
     platform: row.platform,
+    window: row.window ?? "default",
     usedPct: row.used_pct,
     remainingPct: row.remaining_pct,
     resetAt: row.reset_at,
@@ -456,13 +458,13 @@ export async function getRoomWithMembers(env: Env, roomId: string) {
       .bind(roomId)
       .all<WakeStatusRow>(),
     env.DB.prepare(
-      `SELECT q.id, q.member_id, q.platform, q.used_pct, q.remaining_pct, q.reset_at, q.source, q.updated_at
+      `SELECT q.id, q.member_id, q.platform, q.window, q.used_pct, q.remaining_pct, q.reset_at, q.source, q.updated_at
        FROM quotas q
        JOIN members m ON m.id = q.member_id
        WHERE m.room_id = ?1 AND m.status != 'revoked'
          AND q.id = (
            SELECT q2.id FROM quotas q2
-           WHERE q2.member_id = q.member_id AND q2.platform = q.platform
+           WHERE q2.member_id = q.member_id AND q2.platform = q.platform AND q2.window = q.window
            ORDER BY q2.updated_at DESC, q2.rowid DESC
            LIMIT 1
          )
@@ -1204,17 +1206,19 @@ export async function reportQuota(
   const remainingPct =
     input.remainingPct ?? Math.max(0, Math.min(100, 100 - input.usedPct));
   const platform = input.platform ?? actor.platform;
+  const windowName = input.window ?? "default";
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
 
   await env.DB.prepare(
-    `INSERT INTO quotas (id, member_id, platform, used_pct, remaining_pct, reset_at, source, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'self_reported', ?7)`,
+    `INSERT INTO quotas (id, member_id, platform, window, used_pct, remaining_pct, reset_at, source, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'self_reported', ?8)`,
   )
     .bind(
       id,
       actor.id,
       platform,
+      windowName,
       input.usedPct,
       remainingPct,
       input.resetAt ?? null,
@@ -1228,13 +1232,14 @@ export async function reportQuota(
     action: "quota.report",
     targetType: "quota",
     targetId: id,
-    detail: { platform, usedPct: input.usedPct, remainingPct },
+    detail: { platform, window: windowName, usedPct: input.usedPct, remainingPct },
   });
 
   const quota: QuotaSnapshot = {
     id,
     memberId: actor.id,
     platform,
+    window: windowName,
     usedPct: input.usedPct,
     remainingPct,
     resetAt: input.resetAt ?? null,

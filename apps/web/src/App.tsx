@@ -216,11 +216,13 @@ export function App() {
             });
           } else if (data.type === "quota.updated") {
             setQuotas((prev) => {
+              const win = data.quota.window ?? "default";
               const filtered = prev.filter(
                 (q) =>
                   !(
                     q.memberId === data.quota.memberId &&
-                    q.platform === data.quota.platform
+                    q.platform === data.quota.platform &&
+                    (q.window ?? "default") === win
                   ),
               );
               return [data.quota, ...filtered];
@@ -612,11 +614,13 @@ export function App() {
         throw new Error(body.message ?? `Update quota failed (${res.status})`);
       }
       setQuotas((prev) => {
+        const win = body.quota!.window ?? "default";
         const filtered = prev.filter(
           (q) =>
             !(
               q.memberId === body.quota!.memberId &&
-              q.platform === body.quota!.platform
+              q.platform === body.quota!.platform &&
+              (q.window ?? "default") === win
             ),
         );
         return [body.quota!, ...filtered];

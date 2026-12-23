@@ -56,7 +56,7 @@ export class RelayRoomBridge {
   private reconnectAttempt = 0;
   private actor: BridgeActor | null = null;
   private queue: Promise<void> = Promise.resolve();
-  private lastReportedQuota: ProbedQuota | null = null;
+  private lastReportedQuotas = new Map<string, ProbedQuota>();
   private lastQuotaProbeAt = 0;
 
   constructor(
@@ -171,28 +171,34 @@ export class RelayRoomBridge {
     if (!self || this.stopped) return;
     this.lastQuotaProbeAt = Date.now();
     try {
-      const probed = await probeLocalQuota(
+      const probedList = await probeLocalQuota(
         self.platform,
         this.config.command,
         this.config.env,
       );
-      if (!probed) return;
-      const changed =
-        !this.lastReportedQuota ||
-        this.lastReportedQuota.remainingPct !== probed.remainingPct ||
-        this.lastReportedQuota.resetAt !== probed.resetAt;
-      if (!force && !changed) return;
+      if (probedList.length === 0) return;
 
-      await this.apiPost(`/api/rooms/${encodeURIComponent(this.config.roomId)}/quotas`, {
-        platform: probed.platform,
-        usedPct: probed.usedPct,
-        remainingPct: probed.remainingPct,
-        resetAt: probed.resetAt,
-      });
-      this.lastReportedQuota = probed;
-      this.log(
-        `Synced ${probed.platform} quota: ${probed.remainingPct}% remaining`,
-      );
+      for (const probed of probedList) {
+        const key = `${probed.platform}:${probed.window}`;
+        const prev = this.lastReportedQuotas.get(key);
+        const changed =
+          !prev ||
+          prev.remainingPct !== probed.remainingPct ||
+          prev.resetAt !== probed.resetAt;
+        if (!force && !changed) continue;
+
+        await this.apiPost(`/api/rooms/${encodeURIComponent(this.config.roomId)}/quotas`, {
+          platform: probed.platform,
+          window: probed.window,
+          usedPct: probed.usedPct,
+          remainingPct: probed.remainingPct,
+          resetAt: probed.resetAt,
+        });
+        this.lastReportedQuotas.set(key, probed);
+        this.log(
+          `Synced ${probed.platform} (${probed.window}) quota: ${probed.remainingPct}% remaining`,
+        );
+      }
     } catch (err) {
       this.log(
         `[quota sync error] ${err instanceof Error ? err.message : String(err)}`,

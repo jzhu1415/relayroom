@@ -68,9 +68,12 @@ export function Sidebar({
     }
   };
 
-  const getLatestQuota = (platform: "codex" | "antigravity") => {
+  const getLatestQuota = (
+    platform: "codex" | "antigravity",
+    window: "5h" | "weekly" | "default",
+  ) => {
     const matches = quotas
-      .filter((q) => q.platform === platform)
+      .filter((q) => q.platform === platform && (q.window ?? "default") === window)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return matches[0] ?? null;
   };
@@ -285,10 +288,12 @@ export function Sidebar({
 
           <div className="quota-list">
             {QUOTA_PLATFORMS.map(({ platform, label, avatar }) => {
-              const snapshot = getLatestQuota(platform);
-              const pct = snapshot ? Math.round(snapshot.remainingPct) : null;
-              const tone =
-                pct === null ? "unknown" : pct >= 50 ? "high" : pct >= 20 ? "mid" : "low";
+              const q5h = getLatestQuota(platform, "5h");
+              const qWeekly = getLatestQuota(platform, "weekly") ?? getLatestQuota(platform, "default");
+              const rows: Array<{ key: "5h" | "weekly"; title: string; snap: QuotaSnapshot | null }> = [
+                { key: "5h", title: "5小时", snap: q5h },
+                { key: "weekly", title: "周限额", snap: qWeekly },
+              ];
               const isEditing = editingQuotaPlatform === platform;
 
               return (
@@ -298,38 +303,67 @@ export function Sidebar({
                       <MemberAvatar name={label} avatarUrl={avatar} size="xs" />
                       <span className="quota-platform-name">{label}</span>
                     </div>
-                    <div className="quota-value-wrap">
-                      <span className={`quota-pct ${tone}`}>
-                        {pct !== null ? `${pct}%` : "未上报"}
-                      </span>
-                      {token && (
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title="手动更新剩余额度"
-                          onClick={() => {
-                            if (isEditing) {
-                              setEditingQuotaPlatform(null);
-                            } else {
-                              setEditingQuotaPlatform(platform);
-                              setQuotaInput(pct !== null ? String(pct) : "100");
-                            }
-                          }}
-                        >
-                          <EditIcon size={12} />
-                        </button>
-                      )}
-                    </div>
+                    {token && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="手动校准"
+                        onClick={() => {
+                          if (isEditing) {
+                            setEditingQuotaPlatform(null);
+                          } else {
+                            setEditingQuotaPlatform(platform);
+                            setQuotaInput(
+                              qWeekly ? String(Math.round(qWeekly.remainingPct)) : "100",
+                            );
+                          }
+                        }}
+                      >
+                        <EditIcon size={12} />
+                      </button>
+                    )}
                   </div>
 
-                  <div className="quota-bar-track">
-                    <div
-                      className={`quota-bar-fill ${tone}`}
-                      style={{ width: `${pct ?? 0}%` }}
-                    />
+                  <div className="quota-windows">
+                    {rows.map(({ key, title, snap }) => {
+                      const pct = snap ? Math.round(snap.remainingPct) : null;
+                      const tone =
+                        pct === null
+                          ? "unknown"
+                          : pct >= 50
+                            ? "high"
+                            : pct >= 20
+                              ? "mid"
+                              : "low";
+                      const resetLabel = snap?.resetAt
+                        ? new Date(snap.resetAt).toLocaleString([], {
+                            month: "2-digit",
+                            day: "2-digit",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })
+                        : null;
+
+                      return (
+                        <div key={key} className="quota-window-row" title={resetLabel ? `重置时间: ${resetLabel}` : undefined}>
+                          <div className="quota-window-head">
+                            <span className="quota-window-label">{title}</span>
+                            <span className={`quota-pct ${tone}`}>
+                              {pct !== null ? `${pct}%` : "未上报"}
+                            </span>
+                          </div>
+                          <div className="quota-bar-track">
+                            <div
+                              className={`quota-bar-fill ${tone}`}
+                              style={{ width: `${pct ?? 0}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
 
-                  {isEditing ? (
+                  {isEditing && (
                     <form
                       className="quota-edit-form"
                       onSubmit={(e) => void handleQuotaSubmit(e, platform)}
@@ -347,19 +381,6 @@ export function Sidebar({
                         保存
                       </button>
                     </form>
-                  ) : (
-                    snapshot && (
-                      <div className="quota-meta">
-                        <span>
-                          更新于{" "}
-                          {new Date(snapshot.updatedAt).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </span>
-                        {snapshot.resetAt && <span>重置: {snapshot.resetAt}</span>}
-                      </div>
-                    )
                   )}
                 </div>
               );

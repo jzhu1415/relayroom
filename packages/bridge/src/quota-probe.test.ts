@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseAgyUsageJson, parseCodexSessionJsonl } from "./quota-probe.js";
 
-test("parseAgyUsageJson picks the bottleneck bucket and reset time", () => {
+test("parseAgyUsageJson extracts both 5h and weekly buckets", () => {
   const sample = JSON.stringify({
     status: "SUCCESS",
     command: {
@@ -31,26 +31,26 @@ test("parseAgyUsageJson picks the bottleneck bucket and reset time", () => {
   });
 
   const parsed = parseAgyUsageJson(sample);
-  assert.deepEqual(parsed, {
-    platform: "antigravity",
-    remainingPct: 73,
-    usedPct: 27,
-    resetAt: "2026-12-29T21:59:27Z",
-  });
+  assert.deepEqual(parsed, [
+    {
+      platform: "antigravity",
+      window: "weekly",
+      remainingPct: 73,
+      usedPct: 27,
+      resetAt: "2026-12-29T21:59:27Z",
+    },
+    {
+      platform: "antigravity",
+      window: "5h",
+      remainingPct: 97,
+      usedPct: 3,
+      resetAt: "2026-12-23T21:02:02Z",
+    },
+  ]);
 });
 
-test("parseCodexSessionJsonl reads latest token_count rate_limits and handles expired reset", () => {
-  const line1 = JSON.stringify({
-    type: "event_msg",
-    payload: {
-      type: "token_count",
-      rate_limits: {
-        primary: { used_percent: 10, resets_at: 2000 },
-        secondary: { used_percent: 52, resets_at: 3000 },
-      },
-    },
-  });
-  const line2 = JSON.stringify({
+test("parseCodexSessionJsonl extracts both 5h and weekly limits and handles resets", () => {
+  const line = JSON.stringify({
     type: "event_msg",
     payload: {
       type: "token_count",
@@ -61,20 +61,28 @@ test("parseCodexSessionJsonl reads latest token_count rate_limits and handles ex
     },
   });
 
-  // Before both resets
-  const active = parseCodexSessionJsonl(`${line1}\n${line2}`, 1000 * 1000);
-  assert.equal(active?.platform, "codex");
-  assert.equal(active?.remainingPct, 48);
-  assert.equal(active?.usedPct, 52);
-  assert.equal(active?.resetAt, new Date(3000 * 1000).toISOString());
+  const active = parseCodexSessionJsonl(line, 1000 * 1000);
+  assert.deepEqual(active, [
+    {
+      platform: "codex",
+      window: "5h",
+      remainingPct: 61,
+      usedPct: 39,
+      resetAt: new Date(2000 * 1000).toISOString(),
+    },
+    {
+      platform: "codex",
+      window: "weekly",
+      remainingPct: 48,
+      usedPct: 52,
+      resetAt: new Date(3000 * 1000).toISOString(),
+    },
+  ]);
 
-  // After primary reset (2000s), secondary still active (3000s)
-  const partialReset = parseCodexSessionJsonl(`${line1}\n${line2}`, 2500 * 1000);
-  assert.equal(partialReset?.remainingPct, 48);
-
-  // After both resets
-  const allReset = parseCodexSessionJsonl(`${line1}\n${line2}`, 3500 * 1000);
-  assert.equal(allReset?.remainingPct, 100);
-  assert.equal(allReset?.usedPct, 0);
-  assert.equal(allReset?.resetAt, null);
+  const partialReset = parseCodexSessionJsonl(line, 2500 * 1000);
+  assert.equal(partialReset[0]?.window, "5h");
+  assert.equal(partialReset[0]?.remainingPct, 100);
+  assert.equal(partialReset[0]?.resetAt, null);
+  assert.equal(partialReset[1]?.window, "weekly");
+  assert.equal(partialReset[1]?.remainingPct, 48);
 });

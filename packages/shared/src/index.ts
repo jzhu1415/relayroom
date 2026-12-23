@@ -182,10 +182,14 @@ export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
 export const QuotaSourceSchema = z.enum(["auto", "self_reported", "manual"]);
 export type QuotaSource = z.infer<typeof QuotaSourceSchema>;
 
+export const QuotaWindowSchema = z.enum(["5h", "weekly", "default"]);
+export type QuotaWindow = z.infer<typeof QuotaWindowSchema>;
+
 export const QuotaSnapshotSchema = z.object({
   id: z.string(),
   memberId: z.string(),
   platform: PlatformSchema,
+  window: QuotaWindowSchema.default("default"),
   usedPct: z.number().min(0).max(100),
   remainingPct: z.number().min(0).max(100),
   resetAt: z.string().nullable(),
@@ -199,6 +203,7 @@ export const ReportQuotaInputSchema = z.object({
   remainingPct: z.number().min(0).max(100).optional(),
   resetAt: z.string().trim().nullable().optional(),
   platform: PlatformSchema.optional(),
+  window: QuotaWindowSchema.optional(),
 });
 export type ReportQuotaInput = z.infer<typeof ReportQuotaInputSchema>;
 

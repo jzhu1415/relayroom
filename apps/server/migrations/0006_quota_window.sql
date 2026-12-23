@@ -1,0 +1,1 @@
+ALTER TABLE quotas ADD COLUMN window TEXT NOT NULL DEFAULT 'default';
