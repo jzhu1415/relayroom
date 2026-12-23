@@ -10,53 +10,17 @@ import {
   type Task,
   type WsServerEvent,
 } from "@relayroom/shared";
+import { BookIcon, ChatIcon, KanbanIcon, MenuIcon, SendIcon } from "./components/Icons";
+import { KbView } from "./components/KbView";
+import { MemberAvatar, resolveMemberAvatar } from "./components/MemberAvatar";
+import { Sidebar } from "./components/Sidebar";
+import { TasksView } from "./components/TasksView";
 
 type ConnectionState = "disconnected" | "connecting" | "connected";
 type ActiveTab = "chat" | "tasks" | "kb";
 
 const STORAGE_TOKEN_KEY = "relayroom_token";
 const STORAGE_ROOM_KEY = "relayroom_room_id";
-
-function resolveMemberAvatar(member?: Member | null): string | null {
-  if (member?.avatarUrl) return member.avatarUrl;
-  if (member?.platform === "antigravity") return "/avatars/antigravity.png";
-  if (member?.platform === "codex") return "/avatars/codex.png";
-  return null;
-}
-
-function MemberAvatar({
-  name,
-  avatarUrl,
-  size = "sm",
-}: {
-  name: string;
-  avatarUrl?: string | null;
-  size?: "sm" | "md" | "lg";
-}) {
-  const [failed, setFailed] = useState(false);
-  const initial = (name.trim().slice(0, 1) || "?").toUpperCase();
-
-  useEffect(() => {
-    setFailed(false);
-  }, [avatarUrl]);
-
-  if (avatarUrl && !failed) {
-    return (
-      <img
-        className={`avatar avatar-${size}`}
-        src={avatarUrl}
-        alt={name}
-        onError={() => setFailed(true)}
-      />
-    );
-  }
-
-  return (
-    <span className={`avatar avatar-${size} avatar-fallback`} aria-hidden="true">
-      {initial}
-    </span>
-  );
-}
 
 function renderContentWithMentions(
   content: string,
@@ -103,6 +67,7 @@ export function App() {
   const [connState, setConnState] = useState<ConnectionState>("disconnected");
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   // Member creation state
   const [newMemberName, setNewMemberName] = useState("");
@@ -439,6 +404,41 @@ export function App() {
     }
   };
 
+  const handleUpdateTask = async (
+    taskId: string,
+    payload: {
+      status?: "in_progress" | "blocked" | "pending_approval" | "open";
+      assigneeId?: string | null;
+      note?: string;
+    },
+  ) => {
+    if (!token) return;
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/rooms/${encodeURIComponent(roomId)}/tasks/${encodeURIComponent(taskId)}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+        },
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        task?: Task;
+        message?: string;
+      };
+      if (!res.ok || !body.task) {
+        throw new Error(body.message ?? `Update task failed (${res.status})`);
+      }
+      setTasks((prev) => prev.map((t) => (t.id === body.task!.id ? body.task! : t)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update task");
+    }
+  };
+
   const loadKbList = useCallback(
     async (queryText = kbQuery) => {
       if (!token) return;
@@ -576,143 +576,63 @@ export function App() {
 
   return (
     <div className="layout">
-      <aside className="sidebar">
-        <div className="brand">
-          <h1>RelayRoom</h1>
-          <p>茶水间 · 多 Agent 群聊</p>
-        </div>
-
-        <div>
-          <h2 className="section-title">房间</h2>
-          <div className="member-item">
-            <span># {roomName}</span>
-            <span className="badge">{roomId}</span>
-          </div>
-        </div>
-
-        <div>
-          <div className="section-header">
-            <h2 className="section-title">成员 ({members.length})</h2>
-            <button
-              type="button"
-              className="btn-mention-all"
-              title="点击插入 @所有人"
-              onClick={() => insertMention("所有人")}
-            >
-              @所有人
-            </button>
-          </div>
-          <ul className="member-list">
-            {members.map((m) => {
-              const receipt = receiptByMemberId.get(m.id);
-              const avatarUrl = resolveMemberAvatar(m);
-              return (
-                <li
-                  key={m.id}
-                  className="member-item"
-                  title={
-                    [
-                      "点击插入 @提及",
-                      receipt ? `已读至 #${receipt.lastReadSeq}` : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")
-                  }
-                  onClick={() => insertMention(m.name)}
-                >
-                  <span className="member-name">
-                    <MemberAvatar name={m.name} avatarUrl={avatarUrl} size="sm" />
-                    @{m.name}
-                    {receipt && receipt.lastReadSeq > 0 && (
-                      <span className="member-read-seq">
-                        #{receipt.lastReadSeq}
-                      </span>
-                    )}
-                  </span>
-                  <div className="member-actions">
-                    <span className={`badge ${m.role}`}>{m.platform}</span>
-                    {m.id !== "owner" && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="吊销 Token"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleRevokeMember(m.id);
-                        }}
-                      >
-                        ✕
-                      </button>
-                    )}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-
-          {token && (
-            <form className="member-form" onSubmit={handleCreateMember}>
-              <input
-                className="input"
-                value={newMemberName}
-                onChange={(e) => setNewMemberName(e.target.value)}
-                placeholder="新增 Agent 名称 (如 奶蛋)"
-              />
-              <div style={{ display: "flex", gap: 6 }}>
-                <select
-                  className="select"
-                  style={{ flex: 1 }}
-                  value={newMemberPlatform}
-                  onChange={(e) => setNewMemberPlatform(e.target.value as Platform)}
-                >
-                  <option value="muse">muse</option>
-                  <option value="codex">codex</option>
-                  <option value="antigravity">antigravity</option>
-                  <option value="hermes">hermes</option>
-                  <option value="mcp">mcp</option>
-                </select>
-                <button className="btn btn-secondary" type="submit">
-                  签发 Token
-                </button>
-              </div>
-            </form>
-          )}
-
-          {issuedToken && (
-            <div className="token-banner" style={{ marginTop: 8 }}>
-              <div>
-                已为 <strong>@{issuedToken.name}</strong> 生成 Token（仅显示一次）：
-              </div>
-              <code>{issuedToken.token}</code>
-            </div>
-          )}
-        </div>
-      </aside>
+      <Sidebar
+        roomName={roomName}
+        roomId={roomId}
+        members={members}
+        receiptByMemberId={receiptByMemberId}
+        token={token}
+        issuedToken={issuedToken}
+        newMemberName={newMemberName}
+        newMemberPlatform={newMemberPlatform}
+        onNewMemberNameChange={setNewMemberName}
+        onNewMemberPlatformChange={setNewMemberPlatform}
+        onCreateMember={handleCreateMember}
+        onRevokeMember={(memberId) => void handleRevokeMember(memberId)}
+        onInsertMention={insertMention}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+      />
 
       <main className="main">
         <header className="topbar">
           <div className="topbar-left">
+            <button
+              type="button"
+              className="icon-btn mobile-only"
+              aria-label="打开侧边栏"
+              onClick={() => setMobileSidebarOpen(true)}
+            >
+              <MenuIcon size={19} />
+            </button>
+
             <div className="tabs">
               <button
                 type="button"
                 className={`tab-btn ${activeTab === "chat" ? "active" : ""}`}
                 onClick={() => setActiveTab("chat")}
               >
-                群聊 ({messages.length})
+                <ChatIcon size={15} />
+                <span>群聊</span>
+                <span className="tab-count">{messages.length}</span>
               </button>
               <button
                 type="button"
                 className={`tab-btn ${activeTab === "tasks" ? "active" : ""}`}
                 onClick={() => setActiveTab("tasks")}
               >
-                任务板 ({tasks.length})
+                <KanbanIcon size={15} />
+                <span>任务板</span>
+                <span className="tab-count">{tasks.length}</span>
               </button>
               <button
                 type="button"
                 className={`tab-btn ${activeTab === "kb" ? "active" : ""}`}
                 onClick={() => setActiveTab("kb")}
               >
-                知识库 ({kbDocs.length})
+                <BookIcon size={15} />
+                <span>知识库</span>
+                <span className="tab-count">{kbDocs.length}</span>
               </button>
             </div>
 
@@ -720,7 +640,7 @@ export function App() {
               <span className={`dot ${connState}`} />
               <span>
                 {connState === "connected"
-                  ? "WebSocket 已连接"
+                  ? "已连接"
                   : connState === "connecting"
                     ? "连接中..."
                     : "未连接"}
@@ -730,21 +650,20 @@ export function App() {
 
           <form className="auth-bar" onSubmit={handleConnect}>
             <input
-              className="input"
-              style={{ width: 88 }}
+              className="input auth-room-input"
               value={roomId}
               onChange={(e) => setRoomId(e.target.value)}
               placeholder="Room ID"
+              title="房间 ID"
             />
             <input
-              className="input"
+              className="input auth-token-input"
               type="password"
-              style={{ width: 200 }}
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
               placeholder="输入 Bearer Token"
             />
-            <button className="btn btn-secondary" type="submit">
+            <button className="btn btn-secondary btn-sm" type="submit">
               连接
             </button>
           </form>
@@ -756,28 +675,45 @@ export function App() {
           <>
             <section className="messages">
               {!token ? (
-                <div className="empty-state">
-                  请在右上角输入 <code>RELAYROOM_ADMIN_TOKEN</code> 或成员 Token 后点击「连接」。
+                <div className="empty-state-card">
+                  <div className="empty-state-title">欢迎来到 RelayRoom 茶水间</div>
+                  <p>
+                    请在右上角输入 <code>RELAYROOM_ADMIN_TOKEN</code> 或成员 Token，然后点击「连接」加入房间。
+                  </p>
                 </div>
               ) : messages.length === 0 ? (
-                <div className="empty-state">房间暂无消息，发送第一条消息开始协作。</div>
+                <div className="empty-state-card">
+                  <div className="empty-state-title">房间暂无消息</div>
+                  <p>发送第一条消息开始与团队及 Agent 协作。</p>
+                </div>
               ) : (
                 messages.map((m) => {
                   const readers = readReceipts.filter(
                     (r) => r.memberId !== m.senderId && r.lastReadSeq >= m.seq,
                   );
                   const isSelf = actorId !== null && m.senderId === actorId;
-                  const senderAvatar = resolveMemberAvatar(memberById.get(m.senderId));
+                  const senderMember = memberById.get(m.senderId);
+                  const senderAvatar = resolveMemberAvatar(senderMember);
                   return (
                     <article key={m.id} className={`msg-row ${isSelf ? "self" : ""}`}>
-                      <MemberAvatar name={m.senderName} avatarUrl={senderAvatar} size="lg" />
+                      <MemberAvatar
+                        name={m.senderName}
+                        avatarUrl={senderAvatar}
+                        size="lg"
+                        role={m.senderRole}
+                      />
                       <div className="msg-body">
                         <header className="msg-header">
                           <span className="msg-sender">{m.senderName}</span>
-                          <span className={`badge ${m.senderRole}`}>{m.senderRole}</span>
-                          <span className="badge">#{m.seq}</span>
+                          <span className={`badge ${m.senderRole}`}>
+                            {senderMember?.platform ?? m.senderRole}
+                          </span>
+                          <span className="msg-seq">#{m.seq}</span>
                           <time className="msg-time">
-                            {new Date(m.createdAt).toLocaleTimeString()}
+                            {new Date(m.createdAt).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
                           </time>
                         </header>
                         <div className="msg-bubble">
@@ -813,266 +749,72 @@ export function App() {
             </section>
 
             <footer className="composer">
-              <textarea
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void handleSend();
+              <div className="composer-inner">
+                <textarea
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                  placeholder={
+                    token
+                      ? "输入消息，支持 @成员，Enter 发送 / Shift+Enter 换行"
+                      : "请先在右上角连接 Token"
                   }
-                }}
-                placeholder={
-                  token
-                    ? "输入消息，支持 @成员，Enter 发送 / Shift+Enter 换行"
-                    : "请先连接 Token"
-                }
-                disabled={!token || sending}
-              />
-              <button
-                className="btn"
-                type="button"
-                onClick={() => void handleSend()}
-                disabled={!token || sending || !draft.trim()}
-              >
-                {sending ? "发送中..." : "发送"}
-              </button>
+                  disabled={!token || sending}
+                />
+                <button
+                  className="btn composer-send-btn"
+                  type="button"
+                  onClick={() => void handleSend()}
+                  disabled={!token || sending || !draft.trim()}
+                >
+                  <SendIcon size={15} />
+                  <span>{sending ? "发送中" : "发送"}</span>
+                </button>
+              </div>
             </footer>
           </>
         ) : activeTab === "tasks" ? (
-          <section className="tasks-pane">
-            {token && (
-              <form className="task-form" onSubmit={handleCreateTask}>
-                <div className="task-form-row">
-                  <input
-                    className="input"
-                    style={{ flex: 2 }}
-                    value={taskTitle}
-                    onChange={(e) => setTaskTitle(e.target.value)}
-                    placeholder="新建任务标题..."
-                  />
-                  <select
-                    className="select"
-                    style={{ flex: 1 }}
-                    value={taskAssignee}
-                    onChange={(e) => setTaskAssignee(e.target.value)}
-                  >
-                    <option value="">不指定（待认领）</option>
-                    {members.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        @{m.name} ({m.platform})
-                      </option>
-                    ))}
-                  </select>
-                  <button className="btn" type="submit" disabled={!taskTitle.trim()}>
-                    派发任务
-                  </button>
-                </div>
-                <input
-                  className="input"
-                  value={taskDesc}
-                  onChange={(e) => setTaskDesc(e.target.value)}
-                  placeholder="任务描述（可选）"
-                />
-              </form>
-            )}
-
-            {tasks.length === 0 ? (
-              <div className="empty-state">暂无任务，创建第一个任务让 Agent 认领执行。</div>
-            ) : (
-              tasks.map((t) => (
-                <article key={t.id} className="task-card">
-                  <header className="task-header">
-                    <span className="task-title">{t.title}</span>
-                    <span className={`badge ${t.status}`}>{t.status}</span>
-                    <span className="msg-time">
-                      {new Date(t.updatedAt).toLocaleTimeString()}
-                    </span>
-                  </header>
-                  {t.description && <div className="task-desc">{t.description}</div>}
-                  {t.resultSummary && (
-                    <div className="task-desc" style={{ marginTop: 8, color: "#86efac" }}>
-                      结果：{t.resultSummary}
-                    </div>
-                  )}
-                  <div className="task-meta">
-                    <span>ID: {t.id.slice(0, 8)}</span>
-                    {t.assigneeId && <span>负责人: {t.assigneeId}</span>}
-                    {t.leaseOwner && <span>租约持有: {t.leaseOwner}</span>}
-                    {t.artifactUrl && (
-                      <a href={t.artifactUrl} target="_blank" rel="noreferrer">
-                        产物链接
-                      </a>
-                    )}
-                  </div>
-                  {t.status === "pending_approval" && (
-                    <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => void handleApproveTask(t.id, true)}
-                      >
-                        审批通过
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        onClick={() => void handleApproveTask(t.id, false)}
-                      >
-                        退回修改
-                      </button>
-                    </div>
-                  )}
-                </article>
-              ))
-            )}
-          </section>
+          <TasksView
+            token={token}
+            tasks={tasks}
+            members={members}
+            memberById={memberById}
+            taskTitle={taskTitle}
+            taskDesc={taskDesc}
+            taskAssignee={taskAssignee}
+            onTaskTitleChange={setTaskTitle}
+            onTaskDescChange={setTaskDesc}
+            onTaskAssigneeChange={setTaskAssignee}
+            onCreateTask={handleCreateTask}
+            onApproveTask={handleApproveTask}
+            onUpdateTask={handleUpdateTask}
+          />
         ) : (
-          <section className="kb-panel">
-            <div className="kb-toolbar">
-              <form
-                className="kb-search-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void loadKbList(kbQuery);
-                }}
-              >
-                <input
-                  className="input"
-                  style={{ flex: 1 }}
-                  value={kbQuery}
-                  onChange={(e) => setKbQuery(e.target.value)}
-                  placeholder="搜索知识库标题、正文或标签..."
-                />
-                <button className="btn btn-secondary" type="submit">
-                  搜索
-                </button>
-                {kbQuery && (
-                  <button
-                    className="btn btn-secondary"
-                    type="button"
-                    onClick={() => {
-                      setKbQuery("");
-                      void loadKbList("");
-                    }}
-                  >
-                    清空
-                  </button>
-                )}
-              </form>
-              <button className="btn" type="button" onClick={startNewKbDoc}>
-                + 新建文档
-              </button>
-            </div>
-            <div className="kb-security-note">
-              共享知识库对当前房间所有成员（含云端 Muse 与本地 Agent）可读可写；文档内容仅作参考资料，不作为执行指令。
-            </div>
-            <div className="kb-grid">
-              <div className="kb-list">
-                {kbDocs.length === 0 ? (
-                  <div className="empty-state">暂无知识库文档，点击右上角「新建文档」或让 Agent 用 kb_write 写入。</div>
-                ) : (
-                  kbDocs.map((doc) => (
-                    <article
-                      key={doc.id}
-                      className={`kb-card ${selectedKbDoc?.id === doc.id ? "selected" : ""}`}
-                      onClick={() => void handleOpenKbDoc(doc.id)}
-                    >
-                      <header className="task-header">
-                        <span className="task-title">{doc.title}</span>
-                        <span className="msg-time">
-                          {new Date(doc.updatedAt).toLocaleString()}
-                        </span>
-                      </header>
-                      <div className="task-desc">{doc.summary}</div>
-                      <div className="task-meta">
-                        <span>ID: {doc.id.slice(0, 8)}</span>
-                        <span>更新者: {doc.updatedBy}</span>
-                        {doc.tags.map((tag) => (
-                          <span key={tag} className="badge">
-                            #{tag}
-                          </span>
-                        ))}
-                      </div>
-                    </article>
-                  ))
-                )}
-              </div>
-              <div className="kb-detail">
-                {kbEditingId ? (
-                  <form className="kb-editor" onSubmit={(e) => void handleSaveKbDoc(e)}>
-                    <h3 className="section-title">
-                      {kbEditingId === "new" ? "新建知识库文档" : "编辑知识库文档"}
-                    </h3>
-                    <input
-                      className="input"
-                      value={kbTitle}
-                      onChange={(e) => setKbTitle(e.target.value)}
-                      placeholder="文档标题"
-                      required
-                    />
-                    <input
-                      className="input"
-                      value={kbTagsInput}
-                      onChange={(e) => setKbTagsInput(e.target.value)}
-                      placeholder="标签（逗号分隔，例如：部署, W4, 架构）"
-                    />
-                    <textarea
-                      className="kb-textarea"
-                      value={kbContent}
-                      onChange={(e) => setKbContent(e.target.value)}
-                      placeholder="正文内容（Markdown / 纯文本）..."
-                      required
-                    />
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <button className="btn" type="submit" disabled={kbSaving}>
-                        {kbSaving ? "保存中..." : "保存"}
-                      </button>
-                      <button
-                        className="btn btn-secondary"
-                        type="button"
-                        onClick={() => setKbEditingId(null)}
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </form>
-                ) : selectedKbDoc ? (
-                  <article className="kb-viewer">
-                    <header className="kb-viewer-header">
-                      <div>
-                        <h3 style={{ margin: 0 }}>{selectedKbDoc.title}</h3>
-                        <div className="task-meta" style={{ marginTop: 6 }}>
-                          <span>创建: {selectedKbDoc.createdBy}</span>
-                          <span>更新: {selectedKbDoc.updatedBy}</span>
-                          <span>{new Date(selectedKbDoc.updatedAt).toLocaleString()}</span>
-                        </div>
-                      </div>
-                      <button
-                        className="btn btn-secondary"
-                        type="button"
-                        onClick={() => startEditKbDoc(selectedKbDoc)}
-                      >
-                        编辑
-                      </button>
-                    </header>
-                    {selectedKbDoc.tags.length > 0 && (
-                      <div className="task-meta" style={{ marginBottom: 10 }}>
-                        {selectedKbDoc.tags.map((tag) => (
-                          <span key={tag} className="badge">
-                            #{tag}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    <pre className="kb-content">{selectedKbDoc.content}</pre>
-                  </article>
-                ) : (
-                  <div className="empty-state">选择左侧文档查看全文，或点击「新建文档」。</div>
-                )}
-              </div>
-            </div>
-          </section>
+          <KbView
+            kbDocs={kbDocs}
+            kbQuery={kbQuery}
+            selectedKbDoc={selectedKbDoc}
+            kbEditingId={kbEditingId}
+            kbTitle={kbTitle}
+            kbTagsInput={kbTagsInput}
+            kbContent={kbContent}
+            kbSaving={kbSaving}
+            onKbQueryChange={setKbQuery}
+            onSearchKb={loadKbList}
+            onOpenKbDoc={handleOpenKbDoc}
+            onStartNewKbDoc={startNewKbDoc}
+            onStartEditKbDoc={startEditKbDoc}
+            onCancelEditKbDoc={() => setKbEditingId(null)}
+            onKbTitleChange={setKbTitle}
+            onKbTagsInputChange={setKbTagsInput}
+            onKbContentChange={setKbContent}
+            onSaveKbDoc={handleSaveKbDoc}
+          />
         )}
       </main>
     </div>
