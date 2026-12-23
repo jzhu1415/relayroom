@@ -43,7 +43,7 @@ jobs:
         run: pnpm --filter @relayroom/server run deploy
 
       - name: Deploy Web to Cloudflare Pages
-        run: pnpm --filter @relayroom/web exec wrangler pages deploy dist --project-name relayroom-web
+        run: pnpm --filter @relayroom/server exec wrangler pages deploy ../web/dist --project-name relayroom-web
 
       - name: Verify Pages /api proxy returns JSON
         run: |
