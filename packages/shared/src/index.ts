@@ -42,10 +42,25 @@ export const MemberSchema = z.object({
   role: MemberRoleSchema,
   platform: PlatformSchema,
   status: MemberStatusSchema,
+  avatarUrl: z.string().nullable().optional(),
   createdAt: z.string(),
   revokedAt: z.string().nullable(),
 });
 export type Member = z.infer<typeof MemberSchema>;
+
+export const SetMemberAvatarInputSchema = z.object({
+  avatarUrl: z
+    .string()
+    .trim()
+    .min(1)
+    .max(500)
+    .refine(
+      (v) => v.startsWith("/") || v.startsWith("https://") || v.startsWith("http://"),
+      "avatarUrl must be a relative path (/...) or http(s) URL",
+    )
+    .nullable(),
+});
+export type SetMemberAvatarInput = z.infer<typeof SetMemberAvatarInputSchema>;
 
 export const CreateMemberInputSchema = z.object({
   name: z.string().trim().min(1).max(64),
@@ -418,8 +433,11 @@ export function splitMessageMentions(
       const hasValidTrail = !MENTION_TRAILING_REJECT.test(
         content.slice(globalEnd),
       );
+      const isBroadcastMention = name === "所有人" || name.toLowerCase() === "all";
       const matchesKnown =
-        normalizedKnown === undefined || normalizedKnown.has(name.toLowerCase());
+        normalizedKnown === undefined ||
+        isBroadcastMention ||
+        normalizedKnown.has(name.toLowerCase());
 
       if (hasValidLead && hasValidTrail && matchesKnown) {
         pushPlain(segment.text.slice(cursor, match.index));

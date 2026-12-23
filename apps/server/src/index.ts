@@ -10,6 +10,7 @@ import {
   MarkReadInputSchema,
   PostMessageInputSchema,
   SearchKbInputSchema,
+  SetMemberAvatarInputSchema,
   TaskStatusSchema,
   UpdateTaskInputSchema,
   WriteKbDocumentInputSchema,
@@ -33,6 +34,7 @@ import {
   readMessages,
   revokeMember,
   searchKbDocuments,
+  setMemberAvatar,
   setMemberWakeEmail,
   ServiceError,
   updateTask,
@@ -122,6 +124,24 @@ export function createApp() {
     }
     await setMemberWakeEmail(c.env, roomId, actor, memberId, parsed.data.wakeEmail);
     return c.json({ ok: true, memberId, wakeEmail: parsed.data.wakeEmail });
+  });
+
+  app.patch("/api/rooms/:roomId/members/:memberId/avatar", async (c) => {
+    const { roomId, memberId } = c.req.param();
+    const actor = c.get("actor");
+    if (!actor.isAdmin) {
+      throw new ServiceError(403, "forbidden", "Only room admin can set member avatar");
+    }
+    const raw = await c.req.json().catch(() => null);
+    const parsed = SetMemberAvatarInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: "validation_error", message: "Invalid avatarUrl", issues: parsed.error.issues },
+        400,
+      );
+    }
+    await setMemberAvatar(c.env, roomId, actor, memberId, parsed.data.avatarUrl);
+    return c.json({ ok: true, memberId, avatarUrl: parsed.data.avatarUrl });
   });
 
   app.get("/api/rooms/:roomId/messages", async (c) => {

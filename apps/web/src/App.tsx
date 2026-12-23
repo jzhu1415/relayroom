@@ -17,6 +17,47 @@ type ActiveTab = "chat" | "tasks" | "kb";
 const STORAGE_TOKEN_KEY = "relayroom_token";
 const STORAGE_ROOM_KEY = "relayroom_room_id";
 
+function resolveMemberAvatar(member?: Member | null): string | null {
+  if (member?.avatarUrl) return member.avatarUrl;
+  if (member?.platform === "antigravity") return "/avatars/antigravity.png";
+  if (member?.platform === "codex") return "/avatars/codex.png";
+  return null;
+}
+
+function MemberAvatar({
+  name,
+  avatarUrl,
+  size = "sm",
+}: {
+  name: string;
+  avatarUrl?: string | null;
+  size?: "sm" | "md";
+}) {
+  const [failed, setFailed] = useState(false);
+  const initial = (name.trim().slice(0, 1) || "?").toUpperCase();
+
+  useEffect(() => {
+    setFailed(false);
+  }, [avatarUrl]);
+
+  if (avatarUrl && !failed) {
+    return (
+      <img
+        className={`avatar avatar-${size}`}
+        src={avatarUrl}
+        alt={name}
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <span className={`avatar avatar-${size} avatar-fallback`} aria-hidden="true">
+      {initial}
+    </span>
+  );
+}
+
 function renderContentWithMentions(
   content: string,
   knownMemberNames: ReadonlySet<string>,
@@ -80,6 +121,10 @@ export function App() {
   const lastMarkedReadRef = useRef(0);
   const memberNameSet = useMemo(
     () => new Set(members.map((m) => m.name.toLowerCase())),
+    [members],
+  );
+  const memberById = useMemo(
+    () => new Map(members.map((m) => [m.id, m])),
     [members],
   );
   const receiptByMemberId = useMemo(
@@ -546,10 +591,21 @@ export function App() {
         </div>
 
         <div>
-          <h2 className="section-title">成员 ({members.length})</h2>
+          <div className="section-header">
+            <h2 className="section-title">成员 ({members.length})</h2>
+            <button
+              type="button"
+              className="btn-mention-all"
+              title="点击插入 @所有人"
+              onClick={() => insertMention("所有人")}
+            >
+              @所有人
+            </button>
+          </div>
           <ul className="member-list">
             {members.map((m) => {
               const receipt = receiptByMemberId.get(m.id);
+              const avatarUrl = resolveMemberAvatar(m);
               return (
                 <li
                   key={m.id}
@@ -565,6 +621,7 @@ export function App() {
                   onClick={() => insertMention(m.name)}
                 >
                   <span className="member-name">
+                    <MemberAvatar name={m.name} avatarUrl={avatarUrl} size="sm" />
                     @{m.name}
                     {receipt && receipt.lastReadSeq > 0 && (
                       <span className="member-read-seq">
@@ -710,9 +767,11 @@ export function App() {
                     (r) => r.memberId !== m.senderId && r.lastReadSeq >= m.seq,
                   );
                   const isSelf = actorId !== null && m.senderId === actorId;
+                  const senderAvatar = resolveMemberAvatar(memberById.get(m.senderId));
                   return (
                     <article key={m.id} className="msg">
                       <header className="msg-header">
+                        <MemberAvatar name={m.senderName} avatarUrl={senderAvatar} size="md" />
                         <span className="msg-sender">{m.senderName}</span>
                         <span className={`badge ${m.senderRole}`}>{m.senderRole}</span>
                         <span className="badge">#{m.seq}</span>

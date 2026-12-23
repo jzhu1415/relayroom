@@ -7,6 +7,7 @@ import {
   MarkReadInputSchema,
   PostMessageInputSchema,
   SearchKbInputSchema,
+  SetMemberAvatarInputSchema,
   splitMessageMentions,
   WriteKbDocumentInputSchema,
   WsServerEventSchema,
@@ -142,5 +143,19 @@ describe("read receipts schema", () => {
 
     assert.equal(buildKbSummary("  第一行\n\n第二行  ", 20), "第一行 第二行");
     assert.equal(buildKbSummary("abcdefghij", 5), "abcd…");
+  });
+
+  it("supports @所有人 broadcast mentions and avatar validation", () => {
+    const known = new Set(["owner", "奶蛙"]);
+    const parts = splitMessageMentions("@所有人 @奶蛙 @unknown 请查看", known);
+    const highlighted = parts.filter((p) => p.isMention).map((p) => p.name);
+    assert.deepEqual(highlighted, ["所有人", "奶蛙"]);
+
+    assert.equal(
+      SetMemberAvatarInputSchema.parse({ avatarUrl: "/avatars/antigravity.png" }).avatarUrl,
+      "/avatars/antigravity.png",
+    );
+    assert.equal(SetMemberAvatarInputSchema.parse({ avatarUrl: null }).avatarUrl, null);
+    assert.throws(() => SetMemberAvatarInputSchema.parse({ avatarUrl: "javascript:alert(1)" }));
   });
 });

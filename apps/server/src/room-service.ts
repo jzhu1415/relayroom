@@ -51,6 +51,7 @@ interface MemberRow {
   role: Member["role"];
   platform: Member["platform"];
   status: Member["status"];
+  avatar_url: string | null;
   created_at: string;
   revoked_at: string | null;
 }
@@ -105,6 +106,7 @@ function mapMemberRow(row: MemberRow): Member {
     role: row.role,
     platform: row.platform,
     status: row.status,
+    avatarUrl: row.avatar_url ?? null,
     createdAt: row.created_at,
     revokedAt: row.revoked_at,
   };
@@ -388,7 +390,7 @@ export async function getRoomWithMembers(env: Env, roomId: string) {
   const room = await assertRoomExists(env, roomId);
   const [membersResult, receiptsResult, wakeStatusResult] = await Promise.all([
     env.DB.prepare(
-      `SELECT id, room_id, name, role, platform, status, created_at, revoked_at
+      `SELECT id, room_id, name, role, platform, status, avatar_url, created_at, revoked_at
        FROM members
        WHERE room_id = ?1 AND status != 'revoked'
        ORDER BY created_at ASC`,
@@ -500,7 +502,21 @@ export async function postMessage(
 
   const senderName =
     actor.isAdmin && input.senderName ? input.senderName : actor.name;
-  const mentions = extractMentions(input.content);
+  let mentions = extractMentions(input.content);
+  if (mentions.some((m) => m === "所有人" || m.toLowerCase() === "all")) {
+    const activeMembers = await env.DB.prepare(
+      `SELECT name FROM members WHERE room_id = ?1 AND status != 'revoked'`,
+    )
+      .bind(roomId)
+      .all<{ name: string }>();
+    const expanded = new Set(mentions);
+    for (const row of activeMembers.results ?? []) {
+      if (row.name.toLowerCase() !== senderName.toLowerCase()) {
+        expanded.add(row.name);
+      }
+    }
+    mentions = Array.from(expanded);
+  }
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
 
@@ -593,6 +609,7 @@ export async function createMemberWithToken(
     role: input.role,
     platform: input.platform,
     status: "active",
+    avatarUrl: null,
     createdAt: now,
     revokedAt: null,
   };
@@ -637,6 +654,35 @@ export async function setMemberWakeEmail(
     targetType: "member",
     targetId: memberId,
     detail: { enabled: wakeEmail !== null },
+  });
+}
+
+export async function setMemberAvatar(
+  env: Env,
+  roomId: string,
+  actor: AuthActor,
+  memberId: string,
+  avatarUrl: string | null,
+): Promise<void> {
+  if (!actor.isAdmin) {
+    throw new ServiceError(403, "forbidden", "Only room admin can set member avatar");
+  }
+  const update = await env.DB.prepare(
+    `UPDATE members SET avatar_url = ?1
+     WHERE id = ?2 AND room_id = ?3 AND status != 'revoked'`,
+  )
+    .bind(avatarUrl, memberId, roomId)
+    .run();
+  if (!update.meta.changes) {
+    throw new ServiceError(404, "not_found", "Member not found");
+  }
+  await writeAuditLog(env, {
+    roomId,
+    actorId: actor.id,
+    action: "member.avatar.update",
+    targetType: "member",
+    targetId: memberId,
+    detail: { avatarUrl },
   });
 }
 

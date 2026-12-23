@@ -102,6 +102,55 @@ body {
   color: var(--muted);
 }
 
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.btn-mention-all {
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.btn-mention-all:hover {
+  background: rgba(59, 130, 246, 0.28);
+}
+
+.avatar {
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--panel-alt);
+}
+
+.avatar-sm {
+  width: 20px;
+  height: 20px;
+  font-size: 11px;
+}
+
+.avatar-md {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+}
+
+.avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
+  color: var(--text);
+}
+
 .member-actions {
   display: flex;
   align-items: center;
