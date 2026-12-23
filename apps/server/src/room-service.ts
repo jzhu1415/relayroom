@@ -19,6 +19,7 @@ import {
 } from "@relayroom/shared";
 import { hashToken } from "./auth.js";
 import type { AuthActor, Env } from "./types.js";
+import { queueAssignment, queueMention } from "./wake-email.js";
 
 export class ServiceError extends Error {
   constructor(
@@ -300,7 +301,7 @@ export async function postMessage(
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
 
-  await env.DB.prepare(
+  const insertMessage = env.DB.prepare(
     `INSERT INTO messages (
        id, room_id, seq, sender_id, sender_name, sender_role,
        content, mentions_json, task_id, reply_to_id, created_at
@@ -318,8 +319,7 @@ export async function postMessage(
       input.taskId ?? null,
       input.replyToId ?? null,
       now,
-    )
-    .run();
+    );
 
   const message: Message = {
     id,
@@ -335,6 +335,11 @@ export async function postMessage(
     createdAt: now,
   };
 
+  if (mentions.length) {
+    await env.DB.batch([insertMessage, queueMention(env, message)]);
+  } else {
+    await insertMessage.run();
+  }
   await broadcastEvent(env, roomId, { type: "message.created", message });
   return message;
 }
@@ -400,6 +405,36 @@ export async function createMemberWithToken(
 
   await broadcastEvent(env, roomId, { type: "member.joined", member });
   return { member, token };
+}
+
+export async function setMemberWakeEmail(
+  env: Env,
+  roomId: string,
+  actor: AuthActor,
+  memberId: string,
+  wakeEmail: string | null,
+): Promise<void> {
+  const [update] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE members SET wake_email = ?1
+       WHERE id = ?2 AND room_id = ?3 AND status != 'revoked'`,
+    ).bind(wakeEmail, memberId, roomId),
+    env.DB.prepare(
+      `DELETE FROM wake_email_batches WHERE member_id = ?1 AND state != 'finished'
+        AND EXISTS (SELECT 1 FROM members WHERE id = ?1 AND room_id = ?2 AND wake_email IS NOT recipient)`,
+    ).bind(memberId, roomId),
+  ]);
+  if (!update?.meta.changes) {
+    throw new ServiceError(404, "not_found", "Member not found");
+  }
+  await writeAuditLog(env, {
+    roomId,
+    actorId: actor.id,
+    action: "member.wake_email.update",
+    targetType: "member",
+    targetId: memberId,
+    detail: { enabled: wakeEmail !== null },
+  });
 }
 
 export async function revokeMember(
@@ -500,7 +535,7 @@ export async function createTask(
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  await env.DB.prepare(
+  const insertTask = env.DB.prepare(
     `INSERT INTO tasks (
        id, room_id, title, description, status, assignee_id,
        created_by, idempotency_key, created_at, updated_at
@@ -515,8 +550,12 @@ export async function createTask(
       actor.id,
       input.idempotencyKey ?? null,
       now,
-    )
-    .run();
+    );
+  if (input.assigneeId) {
+    await env.DB.batch([insertTask, queueAssignment(env, roomId, actor, id, input.assigneeId, "open", true)]);
+  } else {
+    await insertTask.run();
+  }
 
   const task: Task = {
     id,
@@ -663,17 +702,19 @@ export async function updateTask(
     );
   }
 
-  const nextAssignee =
-    input.assigneeId !== undefined ? input.assigneeId : existing.assignee_id;
   const now = new Date().toISOString();
 
-  await env.DB.prepare(
+  const update = env.DB.prepare(
     `UPDATE tasks
-     SET status = ?1, assignee_id = ?2, updated_at = ?3
+     SET status = ?1, assignee_id = CASE WHEN ?6 THEN ?2 ELSE assignee_id END, updated_at = ?3
      WHERE id = ?4 AND room_id = ?5`,
   )
-    .bind(nextStatus, nextAssignee, now, taskId, roomId)
-    .run();
+    .bind(nextStatus, input.assigneeId ?? null, now, taskId, roomId, Number(input.assigneeId !== undefined));
+  if (input.assigneeId) {
+    await env.DB.batch([queueAssignment(env, roomId, actor, taskId, input.assigneeId, nextStatus, false), update]);
+  } else {
+    await update.run();
+  }
 
   const updated = await env.DB.prepare(
     `SELECT id, room_id, title, description, status, assignee_id, created_by,

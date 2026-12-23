@@ -6,6 +6,9 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 CORS_ORIGIN = "*"
 
+[triggers]
+crons = ["* * * * *"]
+
 [[durable_objects.bindings]]
 name = "ROOM_DO"
 class_name = "RoomDO"

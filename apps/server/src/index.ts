@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { z } from "zod";
 import {
   ApproveTaskInputSchema,
   ClaimTaskInputSchema,
@@ -25,12 +26,15 @@ import {
   postMessage,
   readMessages,
   revokeMember,
+  setMemberWakeEmail,
   ServiceError,
   updateTask,
 } from "./room-service.js";
 import type { AppVariables, Env } from "./types.js";
+import { processWakeEmails } from "./wake-email.js";
 
 export { RoomDO } from "./room-do.js";
+const wakeEmailInput = z.object({ wakeEmail: z.string().trim().max(254).email().nullable() });
 
 export function createApp() {
   const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -95,6 +99,21 @@ export function createApp() {
     const memberId = c.req.param("memberId");
     await revokeMember(c.env, roomId, c.get("actor"), memberId);
     return c.json({ ok: true, memberId });
+  });
+
+  app.patch("/api/rooms/:roomId/members/:memberId/wake-email", async (c) => {
+    const { roomId, memberId } = c.req.param();
+    const actor = c.get("actor");
+    if (!actor.isAdmin) {
+      throw new ServiceError(403, "forbidden", "Only room admin can set wake email");
+    }
+    const raw = await c.req.json().catch(() => null);
+    const parsed = wakeEmailInput.safeParse(raw);
+    if (!parsed.success) {
+      return c.json({ error: "validation_error", message: "Invalid wakeEmail" }, 400);
+    }
+    await setMemberWakeEmail(c.env, roomId, actor, memberId, parsed.data.wakeEmail);
+    return c.json({ ok: true, memberId, wakeEmail: parsed.data.wakeEmail });
   });
 
   app.get("/api/rooms/:roomId/messages", async (c) => {
@@ -243,4 +262,7 @@ export function createApp() {
 }
 
 const app = createApp();
-export default app;
+export default {
+  fetch: app.fetch,
+  scheduled: (_event, env) => processWakeEmails(env),
+} satisfies ExportedHandler<Env>;
