@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   splitMessageMentions,
   type Member,
-  type MemberWakeStatus,
   type Message,
   type Platform,
   type ReadReceipt,
@@ -45,7 +44,6 @@ export function App() {
   const [roomName, setRoomName] = useState("Main Room");
   const [actorId, setActorId] = useState<string | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
-  const [wakeStatuses, setWakeStatuses] = useState<MemberWakeStatus[]>([]);
   const [readReceipts, setReadReceipts] = useState<ReadReceipt[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -78,10 +76,6 @@ export function App() {
     () => new Map(readReceipts.map((r) => [r.memberId, r])),
     [readReceipts],
   );
-  const wakeStatusByMemberId = useMemo(
-    () => new Map(wakeStatuses.map((w) => [w.memberId, w])),
-    [wakeStatuses],
-  );
 
   const loadRoomData = useCallback(async (activeToken: string, activeRoomId: string) => {
     if (!activeToken) return;
@@ -109,7 +103,6 @@ export function App() {
         room: { id: string; name: string };
         members: Member[];
         readReceipts?: ReadReceipt[];
-        wakeStatuses?: MemberWakeStatus[];
         actor?: { id: string };
       };
       const msgData = (await msgRes.json()) as { messages: Message[] };
@@ -121,7 +114,6 @@ export function App() {
       setActorId(roomData.actor?.id ?? null);
       setMembers(roomData.members);
       setReadReceipts(roomData.readReceipts ?? []);
-      setWakeStatuses(roomData.wakeStatuses ?? []);
       setMessages(msgData.messages);
       setTasks(taskData.tasks);
     } catch (err) {
@@ -437,30 +429,6 @@ export function App() {
           <ul className="member-list">
             {members.map((m) => {
               const receipt = receiptByMemberId.get(m.id);
-              const wake = wakeStatusByMemberId.get(m.id);
-              const wakeLabel =
-                wake?.configured
-                  ? wake.state === "failed"
-                    ? "唤醒失败"
-                    : wake.state === "sending"
-                      ? "唤醒中"
-                      : wake.state === "queued"
-                        ? "待唤醒"
-                        : wake.state === "ok"
-                          ? "✉"
-                          : "✉"
-                  : null;
-              const wakeTitle = wake?.configured
-                ? wake.state === "failed"
-                  ? `邮件唤醒失败：${wake.lastError ?? "未知原因"}`
-                  : wake.state === "sending"
-                    ? "正在发送唤醒邮件"
-                    : wake.state === "queued"
-                      ? "唤醒邮件队列中（合并等待）"
-                      : wake.state === "ok"
-                        ? `最近一次唤醒邮件已发送${wake.updatedAt ? ` (${new Date(wake.updatedAt).toLocaleTimeString()})` : ""}`
-                        : "已配置邮件唤醒"
-                : "";
               return (
                 <li
                   key={m.id}
@@ -469,7 +437,6 @@ export function App() {
                     [
                       "点击插入 @提及",
                       receipt ? `已读至 #${receipt.lastReadSeq}` : "",
-                      wakeTitle,
                     ]
                       .filter(Boolean)
                       .join(" · ")
@@ -481,14 +448,6 @@ export function App() {
                     {receipt && receipt.lastReadSeq > 0 && (
                       <span className="member-read-seq">
                         #{receipt.lastReadSeq}
-                      </span>
-                    )}
-                    {wake && wakeLabel && (
-                      <span
-                        className={`wake-badge ${wake.state}`}
-                        title={wakeTitle}
-                      >
-                        {wakeLabel}
                       </span>
                     )}
                   </span>
