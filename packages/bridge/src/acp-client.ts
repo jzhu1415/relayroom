@@ -1,0 +1,183 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import readline from "node:readline";
+
+interface JsonRpcMessage {
+  jsonrpc: "2.0";
+  id?: number | string;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+interface PendingRequest {
+  resolve: (result: Record<string, unknown>) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+export interface AcpClientOptions {
+  command: string;
+  args: string[];
+  cwd: string;
+  env?: Record<string, string>;
+  timeoutMs: number;
+  onLog?: (line: string) => void;
+}
+
+/**
+ * Minimal Agent Client Protocol (ACP) JSON-RPC 2.0 over stdio client.
+ * Supports initialize -> session/new -> session/prompt and collects agent_message_chunk text.
+ */
+export class AcpClient {
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+  private outputChunks: string[] = [];
+  private sessionId: string | null = null;
+
+  constructor(private readonly options: AcpClientOptions) {}
+
+  async start(): Promise<void> {
+    if (this.proc) return;
+
+    this.proc = spawn(this.options.command, this.options.args, {
+      cwd: this.options.cwd,
+      env: { ...process.env, ...this.options.env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const rl = readline.createInterface({ input: this.proc.stdout });
+    rl.on("line", (line) => this.handleLine(line));
+
+    this.proc.stderr.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf8").trim();
+      if (text) {
+        this.options.onLog?.(`[acp stderr] ${text}`);
+      }
+    });
+
+    this.proc.on("exit", (code, signal) => {
+      const err = new Error(`ACP process exited (code=${code}, signal=${signal})`);
+      for (const req of this.pending.values()) {
+        clearTimeout(req.timer);
+        req.reject(err);
+      }
+      this.pending.clear();
+      this.proc = null;
+      this.sessionId = null;
+    });
+
+    await this.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "relayroom-bridge", version: "0.1.0" },
+    });
+
+    const sessionRes = await this.request("session/new", {
+      cwd: this.options.cwd,
+      mcpServers: [],
+    });
+
+    const sid = sessionRes.sessionId;
+    if (typeof sid !== "string" || !sid) {
+      throw new Error("ACP session/new did not return a valid sessionId");
+    }
+    this.sessionId = sid;
+  }
+
+  async prompt(text: string): Promise<string> {
+    if (!this.proc || !this.sessionId) {
+      await this.start();
+    }
+    this.outputChunks = [];
+    const res = await this.request("session/prompt", {
+      sessionId: this.sessionId,
+      prompt: [{ type: "text", text }],
+    });
+
+    const collected = this.outputChunks.join("").trim();
+    if (collected.length > 0) {
+      return collected;
+    }
+
+    const stopReason = typeof res.stopReason === "string" ? res.stopReason : "done";
+    return `(ACP session completed: ${stopReason})`;
+  }
+
+  close(): void {
+    if (this.proc) {
+      this.proc.kill("SIGTERM");
+      this.proc = null;
+    }
+    this.sessionId = null;
+  }
+
+  private request(
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (!this.proc) {
+      return Promise.reject(new Error("ACP process is not running"));
+    }
+    const id = this.nextId++;
+    const payload: JsonRpcMessage = { jsonrpc: "2.0", id, method, params };
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ACP request '${method}' timed out after ${this.options.timeoutMs}ms`));
+      }, this.options.timeoutMs);
+
+      this.pending.set(id, { resolve, reject, timer });
+      this.proc!.stdin.write(JSON.stringify(payload) + "\n");
+    });
+  }
+
+  private handleLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    let msg: JsonRpcMessage;
+    try {
+      msg = JSON.parse(trimmed) as JsonRpcMessage;
+    } catch {
+      this.options.onLog?.(`[acp non-json] ${trimmed}`);
+      return;
+    }
+
+    if (msg.id !== undefined && typeof msg.id === "number" && !msg.method) {
+      const pending = this.pending.get(msg.id);
+      if (!pending) return;
+      this.pending.delete(msg.id);
+      clearTimeout(pending.timer);
+      if (msg.error) {
+        pending.reject(new Error(`ACP error ${msg.error.code}: ${msg.error.message}`));
+      } else {
+        pending.resolve(msg.result ?? {});
+      }
+      return;
+    }
+
+    if (msg.method === "session/update" && msg.params) {
+      const update = msg.params.update as Record<string, unknown> | undefined;
+      if (update?.sessionUpdate === "agent_message_chunk") {
+        const content = update.content as Record<string, unknown> | undefined;
+        if (content?.type === "text" && typeof content.text === "string") {
+          this.outputChunks.push(content.text);
+        }
+      }
+      return;
+    }
+
+    // Fail-closed for unexpected permission prompts from ACP agent
+    if (msg.method === "session/request_permission" && msg.id !== undefined) {
+      const reply: JsonRpcMessage = {
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { outcome: { outcome: "cancelled" } },
+      };
+      this.proc?.stdin.write(JSON.stringify(reply) + "\n");
+    }
+  }
+}

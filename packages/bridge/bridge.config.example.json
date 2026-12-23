@@ -1,0 +1,12 @@
+{
+  "serverUrl": "https://relayroom-server.jzhu1415.workers.dev",
+  "roomId": "main",
+  "token": "rr_your_agent_token_here",
+  "mode": "acp",
+  "command": "codex-acp",
+  "args": [],
+  "cwd": "/path/to/your/workspace",
+  "heartbeatIntervalMs": 30000,
+  "autoClaimAssignedTasks": true,
+  "requireApprovalOnComplete": false
+}

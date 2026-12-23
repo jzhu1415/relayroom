@@ -64,6 +64,25 @@ importers:
         specifier: ^6.2.0
         version: 6.4.6(@types/node@26.6.12)(tsx@4.23.16)
 
+  packages/bridge:
+    dependencies:
+      '@relayroom/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.10
+        version: 22.20.8
+      tsx:
+        specifier: ^4.19.3
+        version: 4.23.16
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+
   packages/shared:
     dependencies:
       zod:
