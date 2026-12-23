@@ -24,6 +24,7 @@ import {
   type WriteKbDocumentInput,
   type WsServerEvent,
 } from "@relayroom/shared";
+import { enqueueMuse, museStatuses } from "./muse.js";
 import { hashToken } from "./auth.js";
 import type { AuthActor, Env } from "./types.js";
 import { queueAssignment, queueMention } from "./wake-email.js";
@@ -414,7 +415,7 @@ function mapWakeStatusRow(row: WakeStatusRow): MemberWakeStatus {
 
 export async function getRoomWithMembers(env: Env, roomId: string) {
   const room = await assertRoomExists(env, roomId);
-  const [membersResult, receiptsResult, wakeStatusResult, quotasResult] = await Promise.all([
+  const [membersResult, receiptsResult, wakeStatusResult, quotasResult, muse] = await Promise.all([
     env.DB.prepare(
       `SELECT id, room_id, name, role, platform, status, avatar_url, created_at, revoked_at
        FROM members
@@ -472,6 +473,7 @@ export async function getRoomWithMembers(env: Env, roomId: string) {
     )
       .bind(roomId)
       .all<QuotaRow>(),
+    museStatuses(env, roomId),
   ]);
 
   return {
@@ -483,6 +485,7 @@ export async function getRoomWithMembers(env: Env, roomId: string) {
     members: (membersResult.results ?? []).map(mapMemberRow),
     readReceipts: (receiptsResult.results ?? []).map(mapReadReceiptRow),
     wakeStatuses: (wakeStatusResult.results ?? []).map(mapWakeStatusRow),
+    muse,
     quotas: (quotasResult.results ?? []).map(mapQuotaRow),
   };
 }
@@ -524,13 +527,63 @@ export async function readMessages(
   return (result.results ?? []).reverse().map(mapMessageRow);
 }
 
+export async function readMuseInbox(env: Env, actor: AuthActor, limit: number) {
+  if (actor.platform !== "muse" || actor.role !== "agent") {
+    throw new ServiceError(403, "forbidden", "Use a Muse agent token");
+  }
+  const { id, roomId } = actor;
+  const [check, inbox] = await env.DB.batch<MessageRow | { muse_mode: string }>([
+    env.DB.prepare(
+      `UPDATE members SET muse_checked_at = ?3 WHERE id = ?1 AND room_id = ?2
+       AND status != 'revoked' RETURNING muse_mode`,
+    ).bind(id, roomId, new Date().toISOString()),
+    env.DB.prepare(
+      `SELECT msg.* FROM muse_inbox i JOIN messages msg ON msg.id = i.message_id
+       JOIN members m ON i.member_id = m.id
+       WHERE i.member_id = ?1 AND msg.room_id = ?2 AND m.room_id = ?2
+         AND m.status != 'revoked' AND m.muse_mode != 'paused' AND i.replied_at IS NULL
+       ORDER BY i.seq LIMIT ?3`,
+    ).bind(id, roomId, limit + 1),
+  ]);
+  const rows = (inbox?.results ?? []) as MessageRow[];
+  const messages = rows.slice(0, limit).map(mapMessageRow);
+  const last = messages.at(-1);
+  if (last) await markRead(env, roomId, actor, last.seq);
+  const state = check?.results[0];
+  if (!state || !("muse_mode" in state)) {
+    throw new ServiceError(403, "forbidden", "Inactive Muse account");
+  }
+  return { roomId, mode: state.muse_mode, messages, hasMore: rows.length > limit };
+}
+
 export async function postMessage(
   env: Env,
   roomId: string,
   actor: AuthActor,
   input: PostMessageInput,
+  inboxOnly = false,
 ): Promise<Message> {
   await assertRoomExists(env, roomId);
+  const delivery = actor.platform === "muse" && input.replyToId
+    ? await env.DB.prepare(
+      `SELECT i.reply_id, i.replied_at, msg.task_id FROM muse_inbox i
+       JOIN messages msg ON msg.id = i.message_id JOIN members m ON m.id = i.member_id
+       WHERE i.member_id = ?1 AND i.message_id = ?2 AND msg.room_id = ?3
+         AND m.room_id = ?3 AND m.status != 'revoked' AND m.muse_mode != 'paused'`,
+    ).bind(actor.id, input.replyToId, roomId)
+      .first<{ reply_id: string; replied_at: string | null; task_id: string | null }>()
+    : null;
+  if (inboxOnly && !delivery) {
+    throw new ServiceError(404, "not_found", "Message not in your active Muse inbox");
+  }
+  const previousReply = async (id: string) => {
+    const row = await env.DB.prepare("SELECT * FROM messages WHERE id = ?1 AND room_id = ?2 AND sender_id = ?3")
+      .bind(id, roomId, actor.id).first<MessageRow>();
+    if (!row) throw new ServiceError(409, "conflict", "Reply unavailable");
+    return mapMessageRow(row);
+  };
+  if (delivery?.replied_at) return previousReply(delivery.reply_id);
+  const taskId = delivery ? delivery.task_id : input.taskId ?? null;
 
   const doId = env.ROOM_DO.idFromName(roomId);
   const stub = env.ROOM_DO.get(doId);
@@ -544,7 +597,7 @@ export async function postMessage(
 
   const senderName =
     actor.isAdmin && input.senderName ? input.senderName : actor.name;
-  let mentions = extractMentions(input.content);
+  let mentions = delivery ? [] : extractMentions(input.content);
   if (mentions.some((m) => m === "所有人" || m.toLowerCase() === "all")) {
     const activeMembers = await env.DB.prepare(
       `SELECT name FROM members WHERE room_id = ?1 AND status != 'revoked'`,
@@ -560,13 +613,13 @@ export async function postMessage(
     mentions = Array.from(expanded);
   }
   const now = new Date().toISOString();
-  const id = crypto.randomUUID();
+  const id = delivery?.reply_id ?? crypto.randomUUID();
 
   const insertMessage = env.DB.prepare(
     `INSERT INTO messages (
        id, room_id, seq, sender_id, sender_name, sender_role,
        content, mentions_json, task_id, reply_to_id, created_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO NOTHING`,
   )
     .bind(
       id,
@@ -577,7 +630,7 @@ export async function postMessage(
       actor.role,
       input.content,
       JSON.stringify(mentions),
-      input.taskId ?? null,
+      taskId,
       input.replyToId ?? null,
       now,
     );
@@ -591,15 +644,26 @@ export async function postMessage(
     senderRole: actor.role,
     content: input.content,
     mentions,
-    taskId: input.taskId ?? null,
+    taskId,
     replyToId: input.replyToId ?? null,
     createdAt: now,
   };
 
-  if (mentions.length) {
-    await env.DB.batch([insertMessage, queueMention(env, message)]);
+  if (delivery) {
+    const [inserted] = await env.DB.batch([
+      insertMessage,
+      env.DB.prepare("UPDATE muse_inbox SET replied_at = ?1 WHERE reply_id = ?2 AND replied_at IS NULL")
+        .bind(now, id),
+    ]);
+    if (!inserted?.meta.changes) return previousReply(delivery.reply_id);
   } else {
-    await insertMessage.run();
+    const batch = [insertMessage];
+    // Agent replies must not start a new automatic conversation.
+    if (actor.role === "human" || (actor.role === "agent" && !message.replyToId && mentions.length)) {
+      batch.push(enqueueMuse(env, message));
+    }
+    if (mentions.length) batch.push(queueMention(env, message));
+    await env.DB.batch(batch);
   }
   await broadcastEvent(env, roomId, { type: "message.created", message });
   return message;
@@ -1205,24 +1269,44 @@ export async function reportQuota(
 ): Promise<QuotaSnapshot> {
   const remainingPct =
     input.remainingPct ?? Math.max(0, Math.min(100, 100 - input.usedPct));
-  const platform = input.platform ?? actor.platform;
-  const windowName = input.window ?? "default";
+  const memberId = input.memberId ?? actor.id;
+  if (!actor.isAdmin && (memberId !== actor.id || (input.platform && input.platform !== actor.platform))) {
+    throw new ServiceError(403, "forbidden", "Only admins can update another account");
+  }
+  const target = await env.DB.prepare(
+    "SELECT platform FROM members WHERE id = ?1 AND room_id = ?2 AND status != 'revoked'",
+  ).bind(memberId, actor.roomId).first<{ platform: Member["platform"] }>();
+  if (!target) throw new ServiceError(404, "not_found", "Account not found");
+  // Older dashboards reported an admin-owned snapshot with only a platform.
+  const platform = actor.isAdmin && !input.memberId ? input.platform ?? target.platform : target.platform;
+  if (Math.abs(input.usedPct + remainingPct - 100) > 0.01) {
+    throw new ServiceError(400, "invalid_quota", "Used and remaining percentages must add up to 100");
+  }
+  if (input.resetAt && !Number.isFinite(Date.parse(input.resetAt))) {
+    throw new ServiceError(400, "invalid_quota", "Invalid quota reset time");
+  }
+  const source = actor.isAdmin ? "manual" : "self_reported";
+  const windowName = input.window ?? (platform === "muse" ? "weekly" : "default");
+  if (platform === "muse" && windowName === "5h") {
+    throw new ServiceError(400, "invalid_quota", "Report Muse weekly quota");
+  }
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
 
   await env.DB.prepare(
     `INSERT INTO quotas (id, member_id, platform, window, used_pct, remaining_pct, reset_at, source, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'self_reported', ?8)`,
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?9, ?8)`,
   )
     .bind(
       id,
-      actor.id,
+      memberId,
       platform,
       windowName,
       input.usedPct,
       remainingPct,
       input.resetAt ?? null,
       now,
+      source,
     )
     .run();
 
@@ -1232,18 +1316,18 @@ export async function reportQuota(
     action: "quota.report",
     targetType: "quota",
     targetId: id,
-    detail: { platform, window: windowName, usedPct: input.usedPct, remainingPct },
+    detail: { memberId, source, platform, window: windowName, usedPct: input.usedPct, remainingPct },
   });
 
   const quota: QuotaSnapshot = {
     id,
-    memberId: actor.id,
+    memberId,
     platform,
     window: windowName,
     usedPct: input.usedPct,
     remainingPct,
     resetAt: input.resetAt ?? null,
-    source: "self_reported",
+    source,
     updatedAt: now,
   };
 

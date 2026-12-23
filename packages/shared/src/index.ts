@@ -179,6 +179,15 @@ export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
   return TASK_TRANSITIONS[from].includes(to);
 }
 
+export const MuseModeSchema = z.enum(["mentions", "public", "paused"]);
+export interface MuseStatus {
+  memberId: string;
+  mode: z.infer<typeof MuseModeSchema>;
+  checkedAt: string | null;
+  pending: number;
+  replies24h: number;
+}
+
 export const QuotaSourceSchema = z.enum(["auto", "self_reported", "manual"]);
 export type QuotaSource = z.infer<typeof QuotaSourceSchema>;
 
@@ -199,6 +208,7 @@ export const QuotaSnapshotSchema = z.object({
 export type QuotaSnapshot = z.infer<typeof QuotaSnapshotSchema>;
 
 export const ReportQuotaInputSchema = z.object({
+  memberId: z.string().min(1).optional(),
   usedPct: z.number().min(0).max(100),
   remainingPct: z.number().min(0).max(100).optional(),
   resetAt: z.string().trim().nullable().optional(),

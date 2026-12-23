@@ -6,3 +6,6 @@ dist/
 .DS_Store
 coverage/
 bridge.config.json
+
+# Per-agent bridge files contain local bearer tokens.
+/bridge-*.json

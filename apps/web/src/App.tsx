@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  splitMessageMentions,
+  type MemberWakeStatus,
+  type MuseStatus,
+  type QuotaWindow,
   type KbDocument,
   type KbSearchResult,
   type Member,
@@ -11,7 +13,8 @@ import {
   type Task,
   type WsServerEvent,
 } from "@relayroom/shared";
-import { BookIcon, ChatIcon, CloseIcon, KanbanIcon, MenuIcon, SendIcon } from "./components/Icons";
+import { BookIcon, ChatIcon, CloseIcon, KanbanIcon, MenuIcon } from "./components/Icons";
+import { Chat } from "./components/Chat";
 import { KbView } from "./components/KbView";
 import { MemberAvatar, resolveMemberAvatar } from "./components/MemberAvatar";
 import { Sidebar } from "./components/Sidebar";
@@ -23,32 +26,54 @@ type ActiveTab = "chat" | "tasks" | "kb";
 const STORAGE_TOKEN_KEY = "relayroom_token";
 const STORAGE_ROOM_KEY = "relayroom_room_id";
 
-function renderContentWithMentions(
-  content: string,
-  knownMemberNames: ReadonlySet<string>,
-) {
-  const parts = splitMessageMentions(content, knownMemberNames);
-  return parts.map((part, idx) =>
-    part.isMention ? (
-      <span key={idx} className="mention">
-        {part.text}
-      </span>
-    ) : (
-      <span key={idx}>{part.text}</span>
-    ),
-  );
+export function App() {
+  const [token, setToken] = useState(() => localStorage.getItem(STORAGE_TOKEN_KEY) ?? "");
+  const [roomId, setRoomId] = useState(() => localStorage.getItem(STORAGE_ROOM_KEY) ?? "main");
+  const [error, setError] = useState("");
+  const leave = useCallback((reason = "") => {
+    localStorage.removeItem(STORAGE_TOKEN_KEY);
+    setToken("");
+    setError(reason);
+  }, []);
+  if (token) return <Workspace token={token} roomId={roomId} leave={leave} />;
+  return <main className="lobby">
+    <section className="join">
+      <h1 className="brand"><img src="/relay.svg" width="36" height="36" alt="" />RelayRoom</h1>
+      <img className="wire" src="/wire.svg" width="384" height="204" alt="" />
+      <h2>加入协作房间</h2>
+      <p>与团队和 AI 成员聊天、分派任务、共享知识。</p>
+      <form onSubmit={e => {
+        e.preventDefault();
+        const values = new FormData(e.currentTarget);
+        const next = String(values.get("token")).trim();
+        const room = String(values.get("room")).trim() || "main";
+        if (!next) return setError("请输入访问令牌");
+        localStorage.setItem(STORAGE_TOKEN_KEY, next);
+        localStorage.setItem(STORAGE_ROOM_KEY, room);
+        setRoomId(room);
+        setToken(next);
+        setError("");
+      }}>
+        <label>房间 ID<input className="input" name="room" autoComplete="off" spellCheck={false} defaultValue={roomId} /></label>
+        <label>访问令牌<input className="input" type="password" name="token" autoComplete="current-password" required placeholder="管理员或成员 Token" /></label>
+        {error && <div className="error-banner" role="alert">{error}</div>}
+        <button className="btn">进入房间</button>
+        <small>此设备会记住登录信息，退出房间即可清除令牌。</small>
+      </form>
+    </section>
+  </main>;
 }
 
-export function App() {
-  const [tokenInput, setTokenInput] = useState(
-    () => localStorage.getItem(STORAGE_TOKEN_KEY) ?? "",
-  );
-  const [token, setToken] = useState(
-    () => localStorage.getItem(STORAGE_TOKEN_KEY) ?? "",
-  );
-  const [roomId, setRoomId] = useState(
-    () => localStorage.getItem(STORAGE_ROOM_KEY) ?? "main",
-  );
+function Workspace({ token, roomId, leave }: {
+  token: string;
+  roomId: string;
+  leave: (reason?: string) => void;
+}) {
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [muse, setMuse] = useState<MuseStatus[]>([]);
+  const [wakeStatuses, setWakeStatuses] = useState<MemberWakeStatus[]>([]);
+  const [reply, setReply] = useState<Message | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [roomName, setRoomName] = useState("Main Room");
   const [actorId, setActorId] = useState<string | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
@@ -85,12 +110,7 @@ export function App() {
   const [taskAssignee, setTaskAssignee] = useState("");
 
   const wsRef = useRef<WebSocket | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
   const lastMarkedReadRef = useRef(0);
-  const memberNameSet = useMemo(
-    () => new Set(members.map((m) => m.name.toLowerCase())),
-    [members],
-  );
   const memberById = useMemo(
     () => new Map(members.map((m) => [m.id, m])),
     [members],
@@ -100,20 +120,23 @@ export function App() {
     [readReceipts],
   );
 
-  const loadRoomData = useCallback(async (activeToken: string, activeRoomId: string) => {
+  const loadRoomData = useCallback(async (activeToken: string, activeRoomId: string, signal: AbortSignal) => {
     if (!activeToken) return;
     setError(null);
     try {
-      const headers = { Authorization: `Bearer ${activeToken}` };
+      const options = { headers: { Authorization: `Bearer ${activeToken}` }, signal };
       const [roomRes, msgRes, taskRes, kbRes] = await Promise.all([
-        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}`, { headers }),
-        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/messages?limit=100`, {
-          headers,
-        }),
-        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/tasks`, { headers }),
-        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/kb?limit=50`, { headers }),
+        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}`, options),
+        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/messages?limit=100`, options),
+        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/tasks`, options),
+        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/kb?limit=50`, options),
       ]);
 
+      if (signal.aborted) return;
+      if ([401, 403, 404].includes(roomRes.status)) {
+        leave("无法进入房间，请检查房间 ID 和令牌。");
+        return;
+      }
       if (!roomRes.ok) {
         const body = (await roomRes.json().catch(() => ({}))) as { message?: string };
         throw new Error(body.message ?? `Room request failed (${roomRes.status})`);
@@ -128,7 +151,9 @@ export function App() {
         members: Member[];
         readReceipts?: ReadReceipt[];
         quotas?: QuotaSnapshot[];
-        actor?: { id: string };
+        muse?: MuseStatus[];
+        wakeStatuses?: MemberWakeStatus[];
+        actor?: { id: string; isAdmin: boolean };
       };
       const msgData = (await msgRes.json()) as { messages: Message[] };
       const taskData = taskRes.ok
@@ -138,18 +163,25 @@ export function App() {
         ? ((await kbRes.json()) as { documents: KbSearchResult[] })
         : { documents: [] };
 
+      if (signal.aborted) return;
+      setIsAdmin(roomData.actor?.isAdmin ?? false);
+      setWakeStatuses(roomData.wakeStatuses ?? []);
+      setMuse(roomData.muse ?? []);
       setRoomName(roomData.room.name);
       setActorId(roomData.actor?.id ?? null);
       setMembers(roomData.members);
       setReadReceipts(roomData.readReceipts ?? []);
       setQuotas(roomData.quotas ?? []);
-      setMessages(msgData.messages);
+      setMessages(prev => {
+        const combined = new Map([...prev, ...msgData.messages].map(m => [m.id, m]));
+        return [...combined.values()].sort((a, b) => a.seq - b.seq);
+      });
       setTasks(taskData.tasks);
       setKbDocs(kbData.documents);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load room");
+      if (!signal.aborted) setError(err instanceof Error ? err.message : "加载房间失败");
     }
-  }, []);
+  }, [leave]);
 
   useEffect(() => {
     if (!token) {
@@ -157,7 +189,9 @@ export function App() {
       return;
     }
 
+    const controller = new AbortController();
     let cancelled = false;
+    let reconnecting = false;
     let reconnectTimer: number | undefined;
 
     const connect = () => {
@@ -173,7 +207,8 @@ export function App() {
       ws.onopen = () => {
         if (!cancelled) {
           setConnState("connected");
-          setError(null);
+          if (reconnecting) void loadRoomData(token, roomId, controller.signal);
+          reconnecting = true;
         }
       };
 
@@ -183,7 +218,7 @@ export function App() {
           if (data.type === "message.created") {
             setMessages((prev) => {
               if (prev.some((m) => m.id === data.message.id)) return prev;
-              return [...prev, data.message];
+              return [...prev, data.message].sort((a, b) => a.seq - b.seq);
             });
           } else if (data.type === "task.created") {
             setTasks((prev) =>
@@ -247,10 +282,11 @@ export function App() {
     };
 
     lastMarkedReadRef.current = 0;
-    void loadRoomData(token, roomId);
+    void loadRoomData(token, roomId, controller.signal);
     connect();
 
     return () => {
+      controller.abort();
       cancelled = true;
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
@@ -261,10 +297,51 @@ export function App() {
   }, [token, roomId, loadRoomData]);
 
   useEffect(() => {
-    if (activeTab === "chat") {
-      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [messages.length, activeTab]);
+    if (!mobileSidebarOpen) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileSidebarOpen(false);
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [mobileSidebarOpen]);
+
+  const hasMuse = members.some(m => m.platform === "muse");
+  useEffect(() => {
+    if (!hasMuse) return;
+    const controller = new AbortController();
+    const refresh = async () => {
+      if (document.hidden) return;
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/muse`, {
+          headers: { Authorization: `Bearer ${token}` }, signal: controller.signal,
+        });
+        if (res.ok) {
+          const data = await res.json() as { muse: MuseStatus[] };
+          if (!controller.signal.aborted) setMuse(data.muse);
+        }
+      } catch { /* Retry on the next refresh. */ }
+    };
+    const timer = window.setTimeout(refresh, 450);
+    const interval = window.setInterval(refresh, 60000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      controller.abort();
+      window.clearInterval(interval);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [hasMuse, roomId, token, messages.length, members.length]);
+
+  const handleMuseMode = async (memberId: string, mode: MuseStatus["mode"]) => {
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(memberId)}/muse`, {
+        method: "PATCH", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      if (!res.ok) throw new Error("收件设置保存失败");
+      setMuse(((await res.json()) as { muse: MuseStatus[] }).muse);
+    } catch (err) { setError(err instanceof Error ? err.message : "收件设置保存失败"); }
+  };
 
   useEffect(() => {
     if (!token || activeTab !== "chat" || messages.length === 0) return;
@@ -300,14 +377,6 @@ export function App() {
     };
   }, [token, roomId, activeTab, messages]);
 
-  const handleConnect = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = tokenInput.trim();
-    localStorage.setItem(STORAGE_TOKEN_KEY, trimmed);
-    localStorage.setItem(STORAGE_ROOM_KEY, roomId.trim() || "main");
-    setToken(trimmed);
-  };
-
   const handleSend = async () => {
     const content = draft.trim();
     if (!content || !token || sending) return;
@@ -320,7 +389,7 @@ export function App() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content, replyToId: reply?.id }),
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { message?: string };
@@ -328,13 +397,15 @@ export function App() {
       }
       const data = (await res.json()) as { message: Message };
       setMessages((prev) =>
-        prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message],
+        prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message].sort((a, b) => a.seq - b.seq),
       );
       setDraft("");
+      setReply(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to send message");
     } finally {
       setSending(false);
+      requestAnimationFrame(() => inputRef.current?.focus());
     }
   };
 
@@ -363,7 +434,9 @@ export function App() {
       if (!res.ok || !body.member || !body.token) {
         throw new Error(body.message ?? `Create member failed (${res.status})`);
       }
-      setIssuedToken({ name: body.member.name, token: body.token });
+      const created = body.member;
+      setMembers(prev => prev.some(m => m.id === created.id) ? prev : [...prev, created]);
+      setIssuedToken({ name: created.name, token: body.token });
       setNewMemberName("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create member");
@@ -588,10 +661,10 @@ export function App() {
   };
 
   const handleUpdateQuota = async (
-    platform: "codex" | "antigravity",
+    member: Member,
+    window: QuotaWindow,
     remainingPct: number,
   ) => {
-    if (!token) return;
     setError(null);
     try {
       const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/quotas`, {
@@ -601,7 +674,8 @@ export function App() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          platform,
+          memberId: member.id,
+          window,
           usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
           remainingPct,
         }),
@@ -625,14 +699,18 @@ export function App() {
         );
         return [body.quota!, ...filtered];
       });
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update quota");
+      setError(err instanceof Error ? err.message : "更新额度失败");
+      return false;
     }
   };
 
   const insertMention = (name: string) => {
     setActiveTab("chat");
-    setDraft((prev) => (prev ? `${prev} @${name} ` : `@${name} `));
+    setMobileSidebarOpen(false);
+    setDraft(prev => [prev.replace(/(^|\s)@$/, "").trimEnd(), `@${name} `].filter(Boolean).join(" "));
+    requestAnimationFrame(() => inputRef.current?.focus());
   };
 
   const isRightSidebarOpen = activeTab === "chat" && rightPanel !== null;
@@ -645,7 +723,10 @@ export function App() {
         members={members}
         receiptByMemberId={receiptByMemberId}
         quotas={quotas}
-        token={token}
+        isAdmin={isAdmin}
+        muse={muse}
+        wakeStatuses={wakeStatuses}
+        onMuseMode={handleMuseMode}
         issuedToken={issuedToken}
         newMemberName={newMemberName}
         newMemberPlatform={newMemberPlatform}
@@ -674,12 +755,11 @@ export function App() {
             <div className="tabs">
               <button
                 type="button"
-                className={`tab-btn ${activeTab === "chat" ? "active" : ""}`}
-                onClick={() => setActiveTab("chat")}
+                className={`tab-btn ${activeTab === "chat" && !rightPanel ? "active" : ""}`}
+                onClick={() => { setActiveTab("chat"); setRightPanel(null); }}
               >
                 <ChatIcon size={15} />
                 <span>群聊</span>
-                <span className="tab-count">{messages.length}</span>
               </button>
               <button
                 type="button"
@@ -689,7 +769,7 @@ export function App() {
                     : ""
                 }`}
                 onClick={() => {
-                  if (activeTab === "chat") {
+                  if (activeTab === "chat" && window.matchMedia("(min-width: 1080px)").matches) {
                     setRightPanel((prev) => (prev === "tasks" ? null : "tasks"));
                   } else {
                     setActiveTab("tasks");
@@ -708,7 +788,7 @@ export function App() {
                     : ""
                 }`}
                 onClick={() => {
-                  if (activeTab === "chat") {
+                  if (activeTab === "chat" && window.matchMedia("(min-width: 1080px)").matches) {
                     setRightPanel((prev) => (prev === "kb" ? null : "kb"));
                   } else {
                     setActiveTab("kb");
@@ -724,7 +804,7 @@ export function App() {
             {activeTab !== "chat" && (
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-secondary btn-sm dock-button"
                 onClick={() => {
                   setRightPanel(activeTab);
                   setActiveTab("chat");
@@ -734,148 +814,26 @@ export function App() {
               </button>
             )}
 
-            <div className="status-pill">
-              <span className={`dot ${connState}`} />
-              <span>
-                {connState === "connected"
-                  ? "已连接"
-                  : connState === "connecting"
-                    ? "连接中..."
-                    : "未连接"}
-              </span>
-            </div>
           </div>
-
-          <form className="auth-bar" onSubmit={handleConnect}>
-            <input
-              className="input auth-room-input"
-              value={roomId}
-              onChange={(e) => setRoomId(e.target.value)}
-              placeholder="Room ID"
-              title="房间 ID"
-            />
-            <input
-              className="input auth-token-input"
-              type="password"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="输入 Bearer Token"
-            />
-            <button className="btn btn-secondary btn-sm" type="submit">
-              连接
-            </button>
-          </form>
+          <div className="connection">
+            <span className="status-pill" role="status">
+              <i className={`dot ${connState}`} />
+              {connState === "connected" ? "已连接" : connState === "connecting" ? "连接中…" : "正在重连"}
+            </span>
+            <button className="text-action" onClick={() => {
+              if (confirm("退出房间并清除此设备上的令牌？")) leave();
+            }}>退出</button>
+          </div>
         </header>
 
-        {error && <div className="error-banner">{error}</div>}
+        {error && <div className="error-banner" role="alert">{error}
+          <button className="icon-btn" aria-label="关闭错误提示" onClick={() => setError(null)}><CloseIcon /></button>
+        </div>}
 
         {activeTab === "chat" ? (
-          <>
-            <section className="messages">
-              {!token ? (
-                <div className="empty-state-card">
-                  <div className="empty-state-title">欢迎来到 RelayRoom 茶水间</div>
-                  <p>
-                    请在右上角输入 <code>RELAYROOM_ADMIN_TOKEN</code> 或成员 Token，然后点击「连接」加入房间。
-                  </p>
-                </div>
-              ) : messages.length === 0 ? (
-                <div className="empty-state-card">
-                  <div className="empty-state-title">房间暂无消息</div>
-                  <p>发送第一条消息开始与团队及 Agent 协作。</p>
-                </div>
-              ) : (
-                messages.map((m) => {
-                  const readers = readReceipts.filter(
-                    (r) => r.memberId !== m.senderId && r.lastReadSeq >= m.seq,
-                  );
-                  const isSelf = actorId !== null && m.senderId === actorId;
-                  const senderMember = memberById.get(m.senderId);
-                  const senderAvatar = resolveMemberAvatar(senderMember);
-                  return (
-                    <article key={m.id} className={`msg-row ${isSelf ? "self" : ""}`}>
-                      <MemberAvatar
-                        name={m.senderName}
-                        avatarUrl={senderAvatar}
-                        size="lg"
-                        role={m.senderRole}
-                      />
-                      <div className="msg-body">
-                        <header className="msg-header">
-                          <span className="msg-sender">{m.senderName}</span>
-                          <span className={`badge ${m.senderRole}`}>
-                            {senderMember?.platform ?? m.senderRole}
-                          </span>
-                          <span className="msg-seq">#{m.seq}</span>
-                          <time className="msg-time">
-                            {new Date(m.createdAt).toLocaleTimeString([], {
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}
-                          </time>
-                        </header>
-                        <div className="msg-bubble">
-                          <div className="msg-content">
-                            {renderContentWithMentions(m.content, memberNameSet)}
-                          </div>
-                        </div>
-                        {(readers.length > 0 || isSelf) && (
-                          <footer className="msg-receipts">
-                            {readers.length > 0 ? (
-                              <span
-                                className="receipt-read"
-                                title={readers
-                                  .map(
-                                    (r) =>
-                                      `${r.memberName} (${new Date(r.updatedAt).toLocaleTimeString()})`,
-                                  )
-                                  .join("\n")}
-                              >
-                                ✓ 已读：{readers.map((r) => r.memberName).join("、")}
-                              </span>
-                            ) : (
-                              <span className="receipt-unread">未读</span>
-                            )}
-                          </footer>
-                        )}
-                      </div>
-                    </article>
-                  );
-                })
-              )}
-              <div ref={bottomRef} />
-            </section>
-
-            <footer className="composer">
-              <div className="composer-inner">
-                <textarea
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleSend();
-                    }
-                  }}
-                  placeholder={
-                    token
-                      ? "输入消息，支持 @成员，Enter 发送 / Shift+Enter 换行"
-                      : "请先在右上角连接 Token"
-                  }
-                  disabled={!token || sending}
-                />
-                <button
-                  className="btn composer-send-btn"
-                  type="button"
-                  onClick={() => void handleSend()}
-                  disabled={!token || sending || !draft.trim()}
-                >
-                  <SendIcon size={15} />
-                  <span>{sending ? "发送中" : "发送"}</span>
-                </button>
-              </div>
-            </footer>
-          </>
+          <Chat messages={messages} members={memberById} actorId={actorId} readReceipts={readReceipts}
+            draft={draft} setDraft={setDraft} sending={sending} onSend={handleSend}
+            reply={reply} setReply={setReply} inputRef={inputRef} onMention={insertMention} />
         ) : activeTab === "tasks" ? (
           <TasksView
             token={token}

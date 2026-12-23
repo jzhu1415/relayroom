@@ -11,6 +11,7 @@ export default defineConfig({
         changeOrigin: true,
         ws: true,
       },
+      "/mcp": "http://127.0.0.1:8787",
       "/health": {
         target: "http://127.0.0.1:8787",
         changeOrigin: true,

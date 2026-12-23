@@ -8,6 +8,7 @@ import {
   CreateMemberInputSchema,
   CreateTaskInputSchema,
   MarkReadInputSchema,
+  MuseModeSchema,
   PostMessageInputSchema,
   ReportQuotaInputSchema,
   SearchKbInputSchema,
@@ -17,6 +18,7 @@ import {
   WriteKbDocumentInputSchema,
 } from "@relayroom/shared";
 import { requireAuth } from "./auth.js";
+import { museStatuses } from "./muse.js";
 import { createMcpRouter } from "./mcp.js";
 import { rateLimitMiddleware } from "./rate-limit.js";
 import {
@@ -85,6 +87,30 @@ export function createApp() {
   // W1 + W2: Authenticated REST API
   app.use("/api/*", rateLimitMiddleware);
   app.use("/api/*", requireAuth);
+
+  app.use("/api/rooms/:roomId/*", async (c, next) => {
+    if (c.req.param("roomId") !== c.get("actor").roomId) {
+      throw new ServiceError(403, "forbidden", "Token belongs to another room");
+    }
+    await next();
+  });
+
+  app.get("/api/rooms/:roomId/muse", async (c) =>
+    c.json({ muse: await museStatuses(c.env, c.get("actor").roomId) }),
+  );
+
+  app.patch("/api/rooms/:roomId/members/:memberId/muse", async (c) => {
+    const actor = c.get("actor");
+    if (!actor.isAdmin) throw new ServiceError(403, "forbidden", "Admin only");
+    const parsed = z.object({ mode: MuseModeSchema }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ message: "Invalid Muse mode" }, 400);
+    const result = await c.env.DB.prepare(
+      `UPDATE members SET muse_mode = ?1 WHERE room_id = ?2 AND id = ?3
+       AND status != 'revoked' AND platform = 'muse' AND role = 'agent'`,
+    ).bind(parsed.data.mode, actor.roomId, c.req.param("memberId")).run();
+    if (!result.meta.changes) throw new ServiceError(404, "not_found", "Muse not found");
+    return c.json({ muse: await museStatuses(c.env, actor.roomId) });
+  });
 
   app.get("/api/rooms/:roomId", async (c) => {
     const roomId = c.req.param("roomId");

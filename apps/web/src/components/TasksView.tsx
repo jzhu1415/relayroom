@@ -205,6 +205,13 @@ export function TasksView({
       <article
         key={t.id}
         className={`task-card ${compact ? "kanban-card" : ""}`}
+        tabIndex={0}
+        onKeyDown={e => {
+          if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            setSelectedTaskId(t.id);
+          }
+        }}
         onClick={() => setSelectedTaskId(t.id)}
       >
         <header className="task-card-top">
@@ -299,15 +306,15 @@ export function TasksView({
             <SearchIcon size={15} className="search-icon" />
             <input
               className="input search-input"
-              value={searchQuery}
+              aria-label="搜索任务" value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索任务标题、描述或 ID..."
+              placeholder="搜索任务标题、描述或 ID…"
             />
           </div>
 
           <select
             className="select"
-            value={assigneeFilter}
+            aria-label="按负责人筛选" value={assigneeFilter}
             onChange={(e) => setAssigneeFilter(e.target.value)}
           >
             <option value="all">全部负责人</option>
@@ -400,6 +407,7 @@ export function TasksView({
             <button
               type="button"
               className="icon-btn"
+              aria-label="取消新建任务"
               onClick={() => setShowCreatePanel(false)}
             >
               <CloseIcon size={16} />
@@ -409,7 +417,7 @@ export function TasksView({
             <input
               className="input"
               style={{ flex: 2 }}
-              value={taskTitle}
+              aria-label="任务标题" value={taskTitle}
               onChange={(e) => onTaskTitleChange(e.target.value)}
               placeholder="任务标题（例如：修复 WebSocket 重连竞态）"
               required
@@ -417,7 +425,7 @@ export function TasksView({
             <select
               className="select"
               style={{ flex: 1 }}
-              value={taskAssignee}
+              aria-label="任务负责人" value={taskAssignee}
               onChange={(e) => onTaskAssigneeChange(e.target.value)}
             >
               <option value="">不指定（待认领）</option>
@@ -430,7 +438,7 @@ export function TasksView({
           </div>
           <textarea
             className="input task-desc-input"
-            value={taskDesc}
+            aria-label="任务描述" value={taskDesc}
             onChange={(e) => onTaskDescChange(e.target.value)}
             placeholder="任务描述、验收标准或上下文说明（可选）"
             rows={2}
@@ -512,6 +520,7 @@ export function TasksView({
               <button
                 type="button"
                 className="icon-btn"
+                aria-label="关闭任务详情"
                 onClick={() => setSelectedTaskId(null)}
               >
                 <CloseIcon size={18} />

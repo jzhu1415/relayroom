@@ -273,9 +273,9 @@ export function KbView({
                 <SearchIcon size={15} className="search-icon" />
                 <input
                   className="input search-input"
-                  value={kbQuery}
+                  aria-label="搜索知识库" value={kbQuery}
                   onChange={(e) => onKbQueryChange(e.target.value)}
-                  placeholder="搜索知识库标题、正文或标签..."
+                  placeholder="搜索知识库标题、正文或标签…"
                 />
               </div>
               <button className="btn btn-secondary" type="submit">
@@ -347,6 +347,14 @@ export function KbView({
                 <article
                   key={doc.id}
                   className={`kb-doc-item ${isSelected ? "selected" : ""}`}
+                  tabIndex={0}
+                  role="button"
+                  onKeyDown={e => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void onOpenKbDoc(doc.id);
+                    }
+                  }}
                   onClick={() => void onOpenKbDoc(doc.id)}
                 >
                   <div className="kb-doc-item-header">
@@ -414,14 +422,14 @@ export function KbView({
               <div className="kb-editor-fields">
                 <input
                   className="input kb-title-input"
-                  value={kbTitle}
+                  aria-label="文档标题" value={kbTitle}
                   onChange={(e) => onKbTitleChange(e.target.value)}
-                  placeholder="输入文档标题..."
+                  placeholder="输入文档标题…"
                   required
                 />
                 <input
                   className="input"
-                  value={kbTagsInput}
+                  aria-label="文档标签" value={kbTagsInput}
                   onChange={(e) => onKbTagsInputChange(e.target.value)}
                   placeholder="标签（逗号分隔，例如：部署, W4, 架构）"
                 />
@@ -430,9 +438,9 @@ export function KbView({
               {editorTab === "write" ? (
                 <textarea
                   className="kb-textarea"
-                  value={kbContent}
+                  aria-label="文档正文" value={kbContent}
                   onChange={(e) => onKbContentChange(e.target.value)}
-                  placeholder="支持 Markdown 格式（# 标题、``` 代码块、- 列表、**加粗**）..."
+                  placeholder="支持 Markdown 格式（# 标题、``` 代码块、- 列表、**加粗**）…"
                   required
                 />
               ) : (
