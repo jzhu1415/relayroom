@@ -35,6 +35,7 @@ export class AcpClient {
   private readonly pending = new Map<number, PendingRequest>();
   private outputChunks: string[] = [];
   private sessionId: string | null = null;
+  private permissionCancelled = false;
 
   constructor(private readonly options: AcpClientOptions) {}
 
@@ -91,6 +92,7 @@ export class AcpClient {
       await this.start();
     }
     this.outputChunks = [];
+    this.permissionCancelled = false;
     const res = await this.request("session/prompt", {
       sessionId: this.sessionId,
       prompt: [{ type: "text", text }],
@@ -102,7 +104,10 @@ export class AcpClient {
     }
 
     const stopReason = typeof res.stopReason === "string" ? res.stopReason : "done";
-    return `(ACP session completed: ${stopReason})`;
+    if (this.permissionCancelled) {
+      return `（执行被权限策略拦截：ACP 未授权相关工具操作，stopReason=${stopReason}）`;
+    }
+    return `（ACP 未返回文本输出，stopReason=${stopReason}）`;
   }
 
   close(): void {
@@ -161,10 +166,23 @@ export class AcpClient {
 
     if (msg.method === "session/update" && msg.params) {
       const update = msg.params.update as Record<string, unknown> | undefined;
-      if (update?.sessionUpdate === "agent_message_chunk") {
-        const content = update.content as Record<string, unknown> | undefined;
-        if (content?.type === "text" && typeof content.text === "string") {
-          this.outputChunks.push(content.text);
+      if (
+        update?.sessionUpdate === "agent_message_chunk" ||
+        update?.sessionUpdate === "agent_message"
+      ) {
+        const content = update.content;
+        if (Array.isArray(content)) {
+          for (const item of content) {
+            const part = item as Record<string, unknown> | undefined;
+            if (part?.type === "text" && typeof part.text === "string") {
+              this.outputChunks.push(part.text);
+            }
+          }
+        } else {
+          const part = content as Record<string, unknown> | undefined;
+          if (part?.type === "text" && typeof part.text === "string") {
+            this.outputChunks.push(part.text);
+          }
         }
       }
       return;
@@ -172,6 +190,7 @@ export class AcpClient {
 
     // Fail-closed for unexpected permission prompts from ACP agent
     if (msg.method === "session/request_permission" && msg.id !== undefined) {
+      this.permissionCancelled = true;
       const reply: JsonRpcMessage = {
         jsonrpc: "2.0",
         id: msg.id,
