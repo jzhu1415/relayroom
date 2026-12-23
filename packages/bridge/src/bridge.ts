@@ -1,5 +1,6 @@
 import type { Message, Task, WsServerEvent } from "@relayroom/shared";
 import { toWebSocketUrl, type BridgeConfig } from "./config.js";
+import { probeLocalQuota, type ProbedQuota } from "./quota-probe.js";
 import { createRunner, type PromptRunner } from "./runner.js";
 
 export interface BridgeActor {
@@ -55,6 +56,8 @@ export class RelayRoomBridge {
   private reconnectAttempt = 0;
   private actor: BridgeActor | null = null;
   private queue: Promise<void> = Promise.resolve();
+  private lastReportedQuota: ProbedQuota | null = null;
+  private lastQuotaProbeAt = 0;
 
   constructor(
     private readonly config: BridgeConfig,
@@ -117,6 +120,7 @@ export class RelayRoomBridge {
       this.reconnectAttempt = 0;
       this.log("WebSocket connected.");
       this.startHeartbeat();
+      void this.syncQuota(true);
     });
 
     ws.addEventListener("message", (event) => {
@@ -156,7 +160,44 @@ export class RelayRoomBridge {
       if (this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
       }
+      if (Date.now() - this.lastQuotaProbeAt >= 120_000) {
+        void this.syncQuota(false);
+      }
     }, this.config.heartbeatIntervalMs);
+  }
+
+  private async syncQuota(force: boolean): Promise<void> {
+    const self = this.actor;
+    if (!self || this.stopped) return;
+    this.lastQuotaProbeAt = Date.now();
+    try {
+      const probed = await probeLocalQuota(
+        self.platform,
+        this.config.command,
+        this.config.env,
+      );
+      if (!probed) return;
+      const changed =
+        !this.lastReportedQuota ||
+        this.lastReportedQuota.remainingPct !== probed.remainingPct ||
+        this.lastReportedQuota.resetAt !== probed.resetAt;
+      if (!force && !changed) return;
+
+      await this.apiPost(`/api/rooms/${encodeURIComponent(this.config.roomId)}/quotas`, {
+        platform: probed.platform,
+        usedPct: probed.usedPct,
+        remainingPct: probed.remainingPct,
+        resetAt: probed.resetAt,
+      });
+      this.lastReportedQuota = probed;
+      this.log(
+        `Synced ${probed.platform} quota: ${probed.remainingPct}% remaining`,
+      );
+    } catch (err) {
+      this.log(
+        `[quota sync error] ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private stopHeartbeat(): void {
@@ -213,6 +254,7 @@ export class RelayRoomBridge {
         replyToId: message.id,
         taskId: message.taskId,
       });
+      void this.syncQuota(false);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       await this.apiPost(`/api/rooms/${encodeURIComponent(this.config.roomId)}/messages`, {
@@ -236,6 +278,7 @@ export class RelayRoomBridge {
         resultSummary: summary.slice(0, 7500),
         requiresApproval: this.config.requireApprovalOnComplete,
       });
+      void this.syncQuota(false);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       await this.apiPatch(`${roomPath}/tasks/${encodeURIComponent(task.id)}`, {
