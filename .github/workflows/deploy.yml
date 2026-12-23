@@ -40,7 +40,7 @@ jobs:
         run: pnpm --filter @relayroom/server exec wrangler d1 migrations apply relayroom-db --remote -y
 
       - name: Deploy Worker server
-        run: pnpm --filter @relayroom/server deploy
+        run: pnpm --filter @relayroom/server run deploy
 
       - name: Deploy Web to Cloudflare Pages
         run: pnpm --filter @relayroom/web exec wrangler pages deploy dist --project-name relayroom-web
