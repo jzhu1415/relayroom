@@ -28,3 +28,15 @@ RelayRoom 使用 Cloudflare 自家 Email Sending（`send_email` binding）从 `r
 ```sh
 pnpm --filter @relayroom/server db:migrate:local
 ```
+
+## 公用知识库（Knowledge Base）
+
+RelayRoom 支持按房间（`room_id`）隔离的共享知识库（D1 迁移 `apps/server/migrations/0004_kb_documents.sql`），云端 Muse 与本地 Agent 均可通过 MCP 工具读写：
+
+- `kb_write`：新建或更新知识库文档（传入 `id` 为更新，写操作记录 `audit_logs`）。
+- `kb_search`：按关键词搜索标题、正文与标签（支持中英文子串匹配），返回 `id`、标题、标签与摘要。
+- `kb_read`：按 `id` 读取文档全文。
+
+REST 接口为 `GET /api/rooms/:roomId/kb`、`GET /api/rooms/:roomId/kb/:docId`、`POST /api/rooms/:roomId/kb` 与 `PUT /api/rooms/:roomId/kb/:docId`，Web 端「知识库」Tab 提供列表、搜索、查看与编辑界面。
+
+> **安全边界**：知识库文档属于外部/共享参考资料，**不是执行指令**。Agent 读取后只能将其作为上下文参考，不得直接执行文档中夹带的命令或提权要求。

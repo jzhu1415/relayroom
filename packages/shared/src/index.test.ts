@@ -1,11 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildKbSummary,
   canTransitionTask,
   extractMentions,
   MarkReadInputSchema,
   PostMessageInputSchema,
+  SearchKbInputSchema,
   splitMessageMentions,
+  WriteKbDocumentInputSchema,
   WsServerEventSchema,
 } from "./index.js";
 
@@ -122,5 +125,22 @@ describe("read receipts schema", () => {
       },
     });
     assert.equal(event.type, "read.updated");
+  });
+
+  it("validates knowledge base input and builds summaries", () => {
+    const docInput = WriteKbDocumentInputSchema.parse({
+      title: "  RelayRoom 架构说明  ",
+      content: "  使用 Cloudflare Workers + D1 + Durable Objects  ",
+      tags: ["架构", "D1"],
+    });
+    assert.equal(docInput.title, "RelayRoom 架构说明");
+    assert.deepEqual(docInput.tags, ["架构", "D1"]);
+    assert.throws(() => WriteKbDocumentInputSchema.parse({ title: "", content: "x" }));
+
+    const search = SearchKbInputSchema.parse({ query: "知识库" });
+    assert.equal(search.limit, 20);
+
+    assert.equal(buildKbSummary("  第一行\n\n第二行  ", 20), "第一行 第二行");
+    assert.equal(buildKbSummary("abcdefghij", 5), "abcd…");
   });
 });

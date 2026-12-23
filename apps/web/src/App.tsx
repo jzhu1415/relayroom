@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   splitMessageMentions,
+  type KbDocument,
+  type KbSearchResult,
   type Member,
   type Message,
   type Platform,
@@ -10,7 +12,7 @@ import {
 } from "@relayroom/shared";
 
 type ConnectionState = "disconnected" | "connecting" | "connected";
-type ActiveTab = "chat" | "tasks";
+type ActiveTab = "chat" | "tasks" | "kb";
 
 const STORAGE_TOKEN_KEY = "relayroom_token";
 const STORAGE_ROOM_KEY = "relayroom_room_id";
@@ -47,6 +49,14 @@ export function App() {
   const [readReceipts, setReadReceipts] = useState<ReadReceipt[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [kbDocs, setKbDocs] = useState<KbSearchResult[]>([]);
+  const [kbQuery, setKbQuery] = useState("");
+  const [selectedKbDoc, setSelectedKbDoc] = useState<KbDocument | null>(null);
+  const [kbEditingId, setKbEditingId] = useState<string | null>(null);
+  const [kbTitle, setKbTitle] = useState("");
+  const [kbTagsInput, setKbTagsInput] = useState("");
+  const [kbContent, setKbContent] = useState("");
+  const [kbSaving, setKbSaving] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>("chat");
   const [draft, setDraft] = useState("");
   const [connState, setConnState] = useState<ConnectionState>("disconnected");
@@ -82,12 +92,13 @@ export function App() {
     setError(null);
     try {
       const headers = { Authorization: `Bearer ${activeToken}` };
-      const [roomRes, msgRes, taskRes] = await Promise.all([
+      const [roomRes, msgRes, taskRes, kbRes] = await Promise.all([
         fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}`, { headers }),
         fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/messages?limit=100`, {
           headers,
         }),
         fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/tasks`, { headers }),
+        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/kb?limit=50`, { headers }),
       ]);
 
       if (!roomRes.ok) {
@@ -109,6 +120,9 @@ export function App() {
       const taskData = taskRes.ok
         ? ((await taskRes.json()) as { tasks: Task[] })
         : { tasks: [] };
+      const kbData = kbRes.ok
+        ? ((await kbRes.json()) as { documents: KbSearchResult[] })
+        : { documents: [] };
 
       setRoomName(roomData.room.name);
       setActorId(roomData.actor?.id ?? null);
@@ -116,6 +130,7 @@ export function App() {
       setReadReceipts(roomData.readReceipts ?? []);
       setMessages(msgData.messages);
       setTasks(taskData.tasks);
+      setKbDocs(kbData.documents);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load room");
     }
@@ -379,6 +394,112 @@ export function App() {
     }
   };
 
+  const loadKbList = useCallback(
+    async (queryText = kbQuery) => {
+      if (!token) return;
+      setError(null);
+      try {
+        const params = new URLSearchParams({ limit: "50" });
+        if (queryText.trim()) params.set("query", queryText.trim());
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/kb?${params.toString()}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        const body = (await res.json().catch(() => ({}))) as {
+          documents?: KbSearchResult[];
+          message?: string;
+        };
+        if (!res.ok || !body.documents) {
+          throw new Error(body.message ?? `KB search failed (${res.status})`);
+        }
+        setKbDocs(body.documents);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to search KB");
+      }
+    },
+    [token, roomId, kbQuery],
+  );
+
+  const handleOpenKbDoc = async (docId: string) => {
+    if (!token) return;
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/rooms/${encodeURIComponent(roomId)}/kb/${encodeURIComponent(docId)}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        document?: KbDocument;
+        message?: string;
+      };
+      if (!res.ok || !body.document) {
+        throw new Error(body.message ?? `KB read failed (${res.status})`);
+      }
+      setSelectedKbDoc(body.document);
+      setKbEditingId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load KB document");
+    }
+  };
+
+  const startNewKbDoc = () => {
+    setSelectedKbDoc(null);
+    setKbEditingId("new");
+    setKbTitle("");
+    setKbTagsInput("");
+    setKbContent("");
+  };
+
+  const startEditKbDoc = (doc: KbDocument) => {
+    setKbEditingId(doc.id);
+    setKbTitle(doc.title);
+    setKbTagsInput(doc.tags.join(", "));
+    setKbContent(doc.content);
+  };
+
+  const handleSaveKbDoc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !kbTitle.trim() || !kbContent.trim() || kbSaving) return;
+    setKbSaving(true);
+    setError(null);
+    try {
+      const tags = kbTagsInput
+        .split(/[,，]/)
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const isEdit = kbEditingId && kbEditingId !== "new";
+      const url = isEdit
+        ? `/api/rooms/${encodeURIComponent(roomId)}/kb/${encodeURIComponent(kbEditingId)}`
+        : `/api/rooms/${encodeURIComponent(roomId)}/kb`;
+      const res = await fetch(url, {
+        method: isEdit ? "PUT" : "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          title: kbTitle.trim(),
+          content: kbContent.trim(),
+          tags,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        document?: KbDocument;
+        message?: string;
+      };
+      if (!res.ok || !body.document) {
+        throw new Error(body.message ?? `Save KB failed (${res.status})`);
+      }
+      setSelectedKbDoc(body.document);
+      setKbEditingId(null);
+      await loadKbList();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save KB document");
+    } finally {
+      setKbSaving(false);
+    }
+  };
+
   const handleApproveTask = async (taskId: string, approved: boolean) => {
     if (!token) return;
     setError(null);
@@ -529,6 +650,13 @@ export function App() {
               >
                 任务板 ({tasks.length})
               </button>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === "kb" ? "active" : ""}`}
+                onClick={() => setActiveTab("kb")}
+              >
+                知识库 ({kbDocs.length})
+              </button>
             </div>
 
             <div className="status-pill">
@@ -648,7 +776,7 @@ export function App() {
               </button>
             </footer>
           </>
-        ) : (
+        ) : activeTab === "tasks" ? (
           <section className="tasks-pane">
             {token && (
               <form className="task-form" onSubmit={handleCreateTask}>
@@ -735,6 +863,152 @@ export function App() {
                 </article>
               ))
             )}
+          </section>
+        ) : (
+          <section className="kb-panel">
+            <div className="kb-toolbar">
+              <form
+                className="kb-search-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void loadKbList(kbQuery);
+                }}
+              >
+                <input
+                  className="input"
+                  style={{ flex: 1 }}
+                  value={kbQuery}
+                  onChange={(e) => setKbQuery(e.target.value)}
+                  placeholder="搜索知识库标题、正文或标签..."
+                />
+                <button className="btn btn-secondary" type="submit">
+                  搜索
+                </button>
+                {kbQuery && (
+                  <button
+                    className="btn btn-secondary"
+                    type="button"
+                    onClick={() => {
+                      setKbQuery("");
+                      void loadKbList("");
+                    }}
+                  >
+                    清空
+                  </button>
+                )}
+              </form>
+              <button className="btn" type="button" onClick={startNewKbDoc}>
+                + 新建文档
+              </button>
+            </div>
+            <div className="kb-security-note">
+              共享知识库对当前房间所有成员（含云端 Muse 与本地 Agent）可读可写；文档内容仅作参考资料，不作为执行指令。
+            </div>
+            <div className="kb-grid">
+              <div className="kb-list">
+                {kbDocs.length === 0 ? (
+                  <div className="empty-state">暂无知识库文档，点击右上角「新建文档」或让 Agent 用 kb_write 写入。</div>
+                ) : (
+                  kbDocs.map((doc) => (
+                    <article
+                      key={doc.id}
+                      className={`kb-card ${selectedKbDoc?.id === doc.id ? "selected" : ""}`}
+                      onClick={() => void handleOpenKbDoc(doc.id)}
+                    >
+                      <header className="task-header">
+                        <span className="task-title">{doc.title}</span>
+                        <span className="msg-time">
+                          {new Date(doc.updatedAt).toLocaleString()}
+                        </span>
+                      </header>
+                      <div className="task-desc">{doc.summary}</div>
+                      <div className="task-meta">
+                        <span>ID: {doc.id.slice(0, 8)}</span>
+                        <span>更新者: {doc.updatedBy}</span>
+                        {doc.tags.map((tag) => (
+                          <span key={tag} className="badge">
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                    </article>
+                  ))
+                )}
+              </div>
+              <div className="kb-detail">
+                {kbEditingId ? (
+                  <form className="kb-editor" onSubmit={(e) => void handleSaveKbDoc(e)}>
+                    <h3 className="section-title">
+                      {kbEditingId === "new" ? "新建知识库文档" : "编辑知识库文档"}
+                    </h3>
+                    <input
+                      className="input"
+                      value={kbTitle}
+                      onChange={(e) => setKbTitle(e.target.value)}
+                      placeholder="文档标题"
+                      required
+                    />
+                    <input
+                      className="input"
+                      value={kbTagsInput}
+                      onChange={(e) => setKbTagsInput(e.target.value)}
+                      placeholder="标签（逗号分隔，例如：部署, W4, 架构）"
+                    />
+                    <textarea
+                      className="kb-textarea"
+                      value={kbContent}
+                      onChange={(e) => setKbContent(e.target.value)}
+                      placeholder="正文内容（Markdown / 纯文本）..."
+                      required
+                    />
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button className="btn" type="submit" disabled={kbSaving}>
+                        {kbSaving ? "保存中..." : "保存"}
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        type="button"
+                        onClick={() => setKbEditingId(null)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </form>
+                ) : selectedKbDoc ? (
+                  <article className="kb-viewer">
+                    <header className="kb-viewer-header">
+                      <div>
+                        <h3 style={{ margin: 0 }}>{selectedKbDoc.title}</h3>
+                        <div className="task-meta" style={{ marginTop: 6 }}>
+                          <span>创建: {selectedKbDoc.createdBy}</span>
+                          <span>更新: {selectedKbDoc.updatedBy}</span>
+                          <span>{new Date(selectedKbDoc.updatedAt).toLocaleString()}</span>
+                        </div>
+                      </div>
+                      <button
+                        className="btn btn-secondary"
+                        type="button"
+                        onClick={() => startEditKbDoc(selectedKbDoc)}
+                      >
+                        编辑
+                      </button>
+                    </header>
+                    {selectedKbDoc.tags.length > 0 && (
+                      <div className="task-meta" style={{ marginBottom: 10 }}>
+                        {selectedKbDoc.tags.map((tag) => (
+                          <span key={tag} className="badge">
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <pre className="kb-content">{selectedKbDoc.content}</pre>
+                  </article>
+                ) : (
+                  <div className="empty-state">选择左侧文档查看全文，或点击「新建文档」。</div>
+                )}
+              </div>
+            </div>
           </section>
         )}
       </main>

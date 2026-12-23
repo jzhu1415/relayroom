@@ -449,3 +449,52 @@ export function extractMentions(content: string): string[] {
   }
   return result;
 }
+
+export const KbDocumentSchema = z.object({
+  id: z.string(),
+  roomId: z.string(),
+  title: z.string().min(1).max(200),
+  content: z.string().min(1).max(64000),
+  tags: z.array(z.string()),
+  createdBy: z.string(),
+  updatedBy: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type KbDocument = z.infer<typeof KbDocumentSchema>;
+
+export const KbSearchResultSchema = z.object({
+  id: z.string(),
+  roomId: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  tags: z.array(z.string()),
+  updatedBy: z.string(),
+  updatedAt: z.string(),
+});
+export type KbSearchResult = z.infer<typeof KbSearchResultSchema>;
+
+export const WriteKbDocumentInputSchema = z.object({
+  id: z.string().trim().min(1).optional(),
+  title: z.string().trim().min(1).max(200),
+  content: z.string().trim().min(1).max(64000),
+  tags: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
+});
+export type WriteKbDocumentInput = z.infer<typeof WriteKbDocumentInputSchema>;
+
+export const SearchKbInputSchema = z.object({
+  query: z.string().trim().max(200).optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+});
+export type SearchKbInput = z.infer<typeof SearchKbInputSchema>;
+
+export const ReadKbInputSchema = z.object({
+  id: z.string().trim().min(1),
+});
+export type ReadKbInput = z.infer<typeof ReadKbInputSchema>;
+
+export function buildKbSummary(content: string, maxLength = 240): string {
+  const normalized = content.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLength) return normalized;
+  return `${normalized.slice(0, maxLength - 1)}…`;
+}
