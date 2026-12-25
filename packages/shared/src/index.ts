@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { AttachmentSchema, MAX_FILES } from "./attachments.js";
+export * from "./attachments.js";
 
 export const MemberRoleSchema = z.enum(["human", "agent", "system"]);
 export type MemberRole = z.infer<typeof MemberRoleSchema>;
@@ -76,12 +78,13 @@ export const MessageSchema = z.object({
   senderId: z.string(),
   senderName: z.string(),
   senderRole: MemberRoleSchema,
-  content: z.string().min(1).max(16000),
+  content: z.string().max(16000),
+  attachments: z.array(AttachmentSchema).max(MAX_FILES).optional(),
   mentions: z.array(z.string()),
   taskId: z.string().nullable(),
   replyToId: z.string().nullable(),
   createdAt: z.string(),
-});
+}).refine(m => m.content.length > 0 || !!m.attachments?.length, "Message must have text or attachments");
 export type Message = z.infer<typeof MessageSchema>;
 
 export const PostMessageInputSchema = z.object({
@@ -89,8 +92,33 @@ export const PostMessageInputSchema = z.object({
   senderName: z.string().trim().min(1).max(64).optional(),
   taskId: z.string().trim().min(1).nullable().optional(),
   replyToId: z.string().trim().min(1).nullable().optional(),
+  relay: z.array(z.string().trim().min(1).max(64)).min(2).max(10).optional(),
 });
 export type PostMessageInput = z.infer<typeof PostMessageInputSchema>;
+
+export const RelayStatusSchema = z.enum(["active", "completed", "cancelled"]);
+export type RelayStatus = z.infer<typeof RelayStatusSchema>;
+
+export const RelayParticipantSchema = z.object({
+  memberId: z.string(),
+  memberName: z.string(),
+});
+export type RelayParticipant = z.infer<typeof RelayParticipantSchema>;
+
+export const RelaySchema = z.object({
+  id: z.string(),
+  roomId: z.string(),
+  rootMessageId: z.string(),
+  topic: z.string(),
+  participants: z.array(RelayParticipantSchema),
+  currentIndex: z.number().int().nonnegative(),
+  currentMessageId: z.string(),
+  status: RelayStatusSchema,
+  createdBy: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type Relay = z.infer<typeof RelaySchema>;
 
 export const ReadReceiptSchema = z.object({
   roomId: z.string(),
@@ -153,9 +181,18 @@ export const UpdateTaskInputSchema = z.object({
 });
 export type UpdateTaskInput = z.infer<typeof UpdateTaskInputSchema>;
 
+export function isArtifactUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export const CompleteTaskInputSchema = z.object({
   resultSummary: z.string().trim().min(1).max(8000),
-  artifactUrl: z.string().trim().url().nullable().optional(),
+  artifactUrl: z.string().trim().max(2048).refine(isArtifactUrl, "Expected HTTP(S) URL").nullable().optional(),
   requiresApproval: z.boolean().default(false),
 });
 export type CompleteTaskInput = z.infer<typeof CompleteTaskInputSchema>;
@@ -262,6 +299,10 @@ export const WsServerEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("quota.updated"),
     quota: QuotaSnapshotSchema,
+  }),
+  z.object({
+    type: z.literal("relay.updated"),
+    relay: RelaySchema,
   }),
   z.object({
     type: z.literal("pong"),

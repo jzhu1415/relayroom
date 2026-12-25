@@ -44,6 +44,7 @@ export function queueMention(env: Env, message: Message): D1PreparedStatement {
        END AS payload
      )
      ${INSERT_BATCH}
+       AND EXISTS (SELECT 1 FROM messages WHERE id = ?8 AND room_id = ?2)
        AND m.name COLLATE NOCASE IN (SELECT value FROM json_each(?4))
        AND m.id != ?6 AND (m.platform != 'muse' OR (m.muse_mode != 'paused' AND ?7))
      ${MERGE_BATCH}`,
@@ -54,7 +55,12 @@ export function queueMention(env: Env, message: Message): D1PreparedStatement {
     JSON.stringify(message.mentions),
     message.taskId,
     message.senderId,
-    Number(message.senderRole === "human" || (message.senderRole === "agent" && !message.replyToId)),
+    Number(
+      message.senderRole === "human" ||
+        message.senderRole === "system" ||
+        (message.senderRole === "agent" && !message.replyToId),
+    ),
+    message.id,
   );
 }
 
@@ -67,12 +73,12 @@ export function queueAssignment(
   status: string,
   isNew: boolean,
 ): D1PreparedStatement {
-  // For edits, run before the update in the same D1 batch so repeated assignments do not enqueue.
+  // Run immediately after the conditional write in the same batch.
   return env.DB.prepare(
     `WITH event AS (
        SELECT json_object('sender', ?3, 'task',
          json_object('id', id, 'title', title, 'description', description, 'status', ?6)) AS payload
-       FROM tasks WHERE id = ?4 AND room_id = ?2 AND (?7 OR assignee_id IS NOT ?5)
+       FROM tasks WHERE id = ?4 AND room_id = ?2 AND assignee_id = ?5 AND (?7 OR changes() > 0)
      )
      ${INSERT_BATCH}
        AND m.id = ?5

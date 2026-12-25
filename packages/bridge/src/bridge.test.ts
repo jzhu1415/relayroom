@@ -103,3 +103,38 @@ describe("AcpClient", () => {
     }
   });
 });
+
+describe("ACP attachment capability", () => {
+  for (const image of [true, false]) {
+    it(`only downloads image data when the agent advertises image support (${image})`, async () => {
+      const script = `
+        require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+          const { method, id, params } = JSON.parse(line);
+          const result = method === "initialize"
+            ? { agentCapabilities: { promptCapabilities: { image: ${image} } } }
+            : method === "session/new" ? { sessionId: "s" }
+            : { stopReason: params.prompt[1]?.data ?? "text-only" };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        });
+      `;
+      const client = new AcpClient({ command: process.execPath, args: ["-e", script], cwd: process.cwd(), timeoutMs: 3000 });
+      let downloaded = false;
+      try {
+        const reply = await client.prompt("check", async () => {
+          downloaded = true;
+          return [{ type: "image", mimeType: "image/png", data: "YWJj" }];
+        });
+        assert.equal(downloaded, image);
+        assert.ok(reply.includes(image ? "YWJj" : "text-only"));
+      } finally {
+        client.close();
+      }
+    });
+  }
+  it("rejects missing executables without leaving a stale session", async () => {
+    const client = new AcpClient({ command: "./missing-acp-test", args: [], cwd: process.cwd(), timeoutMs: 3000 });
+    await assert.rejects(client.prompt("one"), /ENOENT/);
+    await assert.rejects(client.prompt("two"), /ENOENT/);
+    client.close();
+  });
+});

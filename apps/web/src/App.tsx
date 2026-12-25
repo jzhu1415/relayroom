@@ -10,15 +10,17 @@ import {
   type Platform,
   type QuotaSnapshot,
   type ReadReceipt,
+  type Relay,
   type Task,
   type WsServerEvent,
 } from "@relayroom/shared";
 import { BookIcon, ChatIcon, CloseIcon, KanbanIcon, MenuIcon } from "./components/Icons";
 import { Chat } from "./components/Chat";
+import { useAgentActivity } from "./lib/useAgentActivity";
 import { KbView } from "./components/KbView";
-import { MemberAvatar, resolveMemberAvatar } from "./components/MemberAvatar";
 import { Sidebar } from "./components/Sidebar";
 import { TasksView } from "./components/TasksView";
+import { apiJson, mergeMessages, messageBody, roomUrl, upsertQuota } from "./lib/api";
 
 type ConnectionState = "disconnected" | "connecting" | "connected";
 type ActiveTab = "chat" | "tasks" | "kb";
@@ -79,7 +81,10 @@ function Workspace({ token, roomId, leave }: {
   const [members, setMembers] = useState<Member[]>([]);
   const [readReceipts, setReadReceipts] = useState<ReadReceipt[]>([]);
   const [quotas, setQuotas] = useState<QuotaSnapshot[]>([]);
+  const [relays, setRelays] = useState<Relay[]>([]);
+  const [relayOrder, setRelayOrder] = useState<string[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const { thinking, trackMessage, stopTracking } = useAgentActivity(messages, members, muse, relays);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [kbDocs, setKbDocs] = useState<KbSearchResult[]>([]);
   const [kbQuery, setKbQuery] = useState("");
@@ -92,6 +97,7 @@ function Workspace({ token, roomId, leave }: {
   const [activeTab, setActiveTab] = useState<ActiveTab>("chat");
   const [rightPanel, setRightPanel] = useState<"tasks" | "kb" | null>(null);
   const [draft, setDraft] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
   const [connState, setConnState] = useState<ConnectionState>("disconnected");
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -153,6 +159,7 @@ function Workspace({ token, roomId, leave }: {
         quotas?: QuotaSnapshot[];
         muse?: MuseStatus[];
         wakeStatuses?: MemberWakeStatus[];
+        relays?: Relay[];
         actor?: { id: string; isAdmin: boolean };
       };
       const msgData = (await msgRes.json()) as { messages: Message[] };
@@ -172,10 +179,8 @@ function Workspace({ token, roomId, leave }: {
       setMembers(roomData.members);
       setReadReceipts(roomData.readReceipts ?? []);
       setQuotas(roomData.quotas ?? []);
-      setMessages(prev => {
-        const combined = new Map([...prev, ...msgData.messages].map(m => [m.id, m]));
-        return [...combined.values()].sort((a, b) => a.seq - b.seq);
-      });
+      setRelays(roomData.relays ?? []);
+      setMessages((prev) => mergeMessages(prev, msgData.messages));
       setTasks(taskData.tasks);
       setKbDocs(kbData.documents);
     } catch (err) {
@@ -216,10 +221,8 @@ function Workspace({ token, roomId, leave }: {
         try {
           const data = JSON.parse(event.data as string) as WsServerEvent;
           if (data.type === "message.created") {
-            setMessages((prev) => {
-              if (prev.some((m) => m.id === data.message.id)) return prev;
-              return [...prev, data.message].sort((a, b) => a.seq - b.seq);
-            });
+            trackMessage(data.message);
+            setMessages(prev => mergeMessages(prev, [data.message]));
           } else if (data.type === "task.created") {
             setTasks((prev) =>
               prev.some((t) => t.id === data.task.id) ? prev : [data.task, ...prev],
@@ -250,17 +253,12 @@ function Workspace({ token, roomId, leave }: {
               return next;
             });
           } else if (data.type === "quota.updated") {
-            setQuotas((prev) => {
-              const win = data.quota.window ?? "default";
-              const filtered = prev.filter(
-                (q) =>
-                  !(
-                    q.memberId === data.quota.memberId &&
-                    q.platform === data.quota.platform &&
-                    (q.window ?? "default") === win
-                  ),
-              );
-              return [data.quota, ...filtered];
+            setQuotas((prev) => upsertQuota(prev, data.quota));
+          } else if (data.type === "relay.updated") {
+            if (data.relay.status !== "active") stopTracking(data.relay.currentMessageId);
+            setRelays((prev) => {
+              const filtered = prev.filter((r) => r.id !== data.relay.id);
+              return data.relay.status === "active" ? [data.relay, ...filtered] : filtered;
             });
           } else if (data.type === "error") {
             setError(data.message);
@@ -270,8 +268,9 @@ function Workspace({ token, roomId, leave }: {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (cancelled) return;
+        if (event.code === 4003) return leave("访问令牌已撤销，请使用新令牌加入房间。");
         setConnState("disconnected");
         reconnectTimer = window.setTimeout(connect, 2500);
       };
@@ -294,7 +293,7 @@ function Workspace({ token, roomId, leave }: {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [token, roomId, loadRoomData]);
+  }, [token, roomId, loadRoomData, trackMessage, stopTracking, leave]);
 
   useEffect(() => {
     if (!mobileSidebarOpen) return;
@@ -334,12 +333,12 @@ function Workspace({ token, roomId, leave }: {
 
   const handleMuseMode = async (memberId: string, mode: MuseStatus["mode"]) => {
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(memberId)}/muse`, {
-        method: "PATCH", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ mode }),
-      });
-      if (!res.ok) throw new Error("收件设置保存失败");
-      setMuse(((await res.json()) as { muse: MuseStatus[] }).muse);
+      const data = await apiJson<{ muse: MuseStatus[] }>(
+        roomUrl(roomId, `/members/${encodeURIComponent(memberId)}/muse`),
+        token,
+        { method: "PATCH", body: { mode }, fallbackError: "收件设置保存失败" },
+      );
+      setMuse(data.muse);
     } catch (err) { setError(err instanceof Error ? err.message : "收件设置保存失败"); }
   };
 
@@ -379,28 +378,24 @@ function Workspace({ token, roomId, leave }: {
 
   const handleSend = async () => {
     const content = draft.trim();
-    if (!content || !token || sending) return;
+    if ((!content && !files.length) || !token || sending || relayOrder.length === 1) return;
     setSending(true);
     setError(null);
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
+      const data = await apiJson<{ message: Message }>(roomUrl(roomId, "/messages"), token, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ content, replyToId: reply?.id }),
+        body: messageBody({
+          content,
+          replyToId: reply?.id,
+          relay: relayOrder.length >= 2 ? relayOrder : undefined,
+        }, files),
       });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { message?: string };
-        throw new Error(body.message ?? `Send failed (${res.status})`);
-      }
-      const data = (await res.json()) as { message: Message };
-      setMessages((prev) =>
-        prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message].sort((a, b) => a.seq - b.seq),
-      );
+      trackMessage(data.message);
+      setMessages((prev) => mergeMessages(prev, [data.message]));
       setDraft("");
+      setFiles([]);
       setReply(null);
+      setRelayOrder([]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to send message");
     } finally {
@@ -409,30 +404,37 @@ function Workspace({ token, roomId, leave }: {
     }
   };
 
+  const handleCancelRelay = async (relayId: string) => {
+    if (!token) return;
+    setError(null);
+    try {
+      const data = await apiJson<{ relay: Relay }>(
+        roomUrl(roomId, `/relays/${encodeURIComponent(relayId)}/cancel`),
+        token,
+        { method: "POST" },
+      );
+      stopTracking(data.relay.currentMessageId);
+      setRelays((prev) => prev.filter((r) => r.id !== data.relay.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "停止接龙失败");
+    }
+  };
+
   const handleCreateMember = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newMemberName.trim() || !token) return;
     setError(null);
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/members`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+      const body = await apiJson<{ member?: Member; token?: string }>(
+        roomUrl(roomId, "/members"),
+        token,
+        {
+          method: "POST",
+          body: { name: newMemberName.trim(), role: "agent", platform: newMemberPlatform },
         },
-        body: JSON.stringify({
-          name: newMemberName.trim(),
-          role: "agent",
-          platform: newMemberPlatform,
-        }),
-      });
-      const body = (await res.json().catch(() => ({}))) as {
-        member?: Member;
-        token?: string;
-        message?: string;
-      };
-      if (!res.ok || !body.member || !body.token) {
-        throw new Error(body.message ?? `Create member failed (${res.status})`);
+      );
+      if (!body.member || !body.token) {
+        throw new Error("Create member failed");
       }
       const created = body.member;
       setMembers(prev => prev.some(m => m.id === created.id) ? prev : [...prev, created]);
@@ -447,17 +449,11 @@ function Workspace({ token, roomId, leave }: {
     if (!token) return;
     setError(null);
     try {
-      const res = await fetch(
-        `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(memberId)}/revoke`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}` },
-        },
+      await apiJson(
+        roomUrl(roomId, `/members/${encodeURIComponent(memberId)}/revoke`),
+        token,
+        { method: "POST" },
       );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { message?: string };
-        throw new Error(body.message ?? `Revoke failed (${res.status})`);
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to revoke member");
     }
@@ -468,25 +464,15 @@ function Workspace({ token, roomId, leave }: {
     if (!taskTitle.trim() || !token) return;
     setError(null);
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/tasks`, {
+      const body = await apiJson<{ task?: Task }>(roomUrl(roomId, "/tasks"), token, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
+        body: {
           title: taskTitle.trim(),
           description: taskDesc.trim(),
           assigneeId: taskAssignee || null,
-        }),
+        },
       });
-      const body = (await res.json().catch(() => ({}))) as {
-        task?: Task;
-        message?: string;
-      };
-      if (!res.ok || !body.task) {
-        throw new Error(body.message ?? `Create task failed (${res.status})`);
-      }
+      if (!body.task) throw new Error("Create task failed");
       setTaskTitle("");
       setTaskDesc("");
       setTaskAssignee("");
@@ -506,24 +492,12 @@ function Workspace({ token, roomId, leave }: {
     if (!token) return;
     setError(null);
     try {
-      const res = await fetch(
-        `/api/rooms/${encodeURIComponent(roomId)}/tasks/${encodeURIComponent(taskId)}`,
-        {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(payload),
-        },
+      const body = await apiJson<{ task?: Task }>(
+        roomUrl(roomId, `/tasks/${encodeURIComponent(taskId)}`),
+        token,
+        { method: "PATCH", body: payload },
       );
-      const body = (await res.json().catch(() => ({}))) as {
-        task?: Task;
-        message?: string;
-      };
-      if (!res.ok || !body.task) {
-        throw new Error(body.message ?? `Update task failed (${res.status})`);
-      }
+      if (!body.task) throw new Error("Update task failed");
       setTasks((prev) => prev.map((t) => (t.id === body.task!.id ? body.task! : t)));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update task");
@@ -537,17 +511,11 @@ function Workspace({ token, roomId, leave }: {
       try {
         const params = new URLSearchParams({ limit: "50" });
         if (queryText.trim()) params.set("query", queryText.trim());
-        const res = await fetch(
-          `/api/rooms/${encodeURIComponent(roomId)}/kb?${params.toString()}`,
-          { headers: { Authorization: `Bearer ${token}` } },
+        const body = await apiJson<{ documents?: KbSearchResult[] }>(
+          roomUrl(roomId, `/kb?${params.toString()}`),
+          token,
         );
-        const body = (await res.json().catch(() => ({}))) as {
-          documents?: KbSearchResult[];
-          message?: string;
-        };
-        if (!res.ok || !body.documents) {
-          throw new Error(body.message ?? `KB search failed (${res.status})`);
-        }
+        if (!body.documents) throw new Error("KB search failed");
         setKbDocs(body.documents);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to search KB");
@@ -560,17 +528,11 @@ function Workspace({ token, roomId, leave }: {
     if (!token) return;
     setError(null);
     try {
-      const res = await fetch(
-        `/api/rooms/${encodeURIComponent(roomId)}/kb/${encodeURIComponent(docId)}`,
-        { headers: { Authorization: `Bearer ${token}` } },
+      const body = await apiJson<{ document?: KbDocument }>(
+        roomUrl(roomId, `/kb/${encodeURIComponent(docId)}`),
+        token,
       );
-      const body = (await res.json().catch(() => ({}))) as {
-        document?: KbDocument;
-        message?: string;
-      };
-      if (!res.ok || !body.document) {
-        throw new Error(body.message ?? `KB read failed (${res.status})`);
-      }
+      if (!body.document) throw new Error("KB read failed");
       setSelectedKbDoc(body.document);
       setKbEditingId(null);
     } catch (err) {
@@ -605,27 +567,17 @@ function Workspace({ token, roomId, leave }: {
         .filter(Boolean);
       const isEdit = kbEditingId && kbEditingId !== "new";
       const url = isEdit
-        ? `/api/rooms/${encodeURIComponent(roomId)}/kb/${encodeURIComponent(kbEditingId)}`
-        : `/api/rooms/${encodeURIComponent(roomId)}/kb`;
-      const res = await fetch(url, {
+        ? roomUrl(roomId, `/kb/${encodeURIComponent(kbEditingId)}`)
+        : roomUrl(roomId, "/kb");
+      const body = await apiJson<{ document?: KbDocument }>(url, token, {
         method: isEdit ? "PUT" : "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
+        body: {
           title: kbTitle.trim(),
           content: kbContent.trim(),
           tags,
-        }),
+        },
       });
-      const body = (await res.json().catch(() => ({}))) as {
-        document?: KbDocument;
-        message?: string;
-      };
-      if (!res.ok || !body.document) {
-        throw new Error(body.message ?? `Save KB failed (${res.status})`);
-      }
+      if (!body.document) throw new Error("Save KB failed");
       setSelectedKbDoc(body.document);
       setKbEditingId(null);
       await loadKbList();
@@ -640,21 +592,11 @@ function Workspace({ token, roomId, leave }: {
     if (!token) return;
     setError(null);
     try {
-      const res = await fetch(
-        `/api/rooms/${encodeURIComponent(roomId)}/tasks/${encodeURIComponent(taskId)}/approve`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ approved }),
-        },
+      await apiJson(
+        roomUrl(roomId, `/tasks/${encodeURIComponent(taskId)}/approve`),
+        token,
+        { method: "POST", body: { approved } },
       );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { message?: string };
-        throw new Error(body.message ?? `Approve failed (${res.status})`);
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to approve task");
     }
@@ -667,38 +609,21 @@ function Workspace({ token, roomId, leave }: {
   ) => {
     setError(null);
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/quotas`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+      const body = await apiJson<{ quota?: QuotaSnapshot }>(
+        roomUrl(roomId, "/quotas"),
+        token,
+        {
+          method: "POST",
+          body: {
+            memberId: member.id,
+            window,
+            usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
+            remainingPct,
+          },
         },
-        body: JSON.stringify({
-          memberId: member.id,
-          window,
-          usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
-          remainingPct,
-        }),
-      });
-      const body = (await res.json().catch(() => ({}))) as {
-        quota?: QuotaSnapshot;
-        message?: string;
-      };
-      if (!res.ok || !body.quota) {
-        throw new Error(body.message ?? `Update quota failed (${res.status})`);
-      }
-      setQuotas((prev) => {
-        const win = body.quota!.window ?? "default";
-        const filtered = prev.filter(
-          (q) =>
-            !(
-              q.memberId === body.quota!.memberId &&
-              q.platform === body.quota!.platform &&
-              (q.window ?? "default") === win
-            ),
-        );
-        return [body.quota!, ...filtered];
-      });
+      );
+      if (!body.quota) throw new Error("Update quota failed");
+      setQuotas((prev) => upsertQuota(prev, body.quota!));
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "更新额度失败");
@@ -714,6 +639,41 @@ function Workspace({ token, roomId, leave }: {
   };
 
   const isRightSidebarOpen = activeTab === "chat" && rightPanel !== null;
+  const tasksViewProps = {
+    isAdmin,
+    tasks,
+    members,
+    memberById,
+    taskTitle,
+    taskDesc,
+    taskAssignee,
+    onTaskTitleChange: setTaskTitle,
+    onTaskDescChange: setTaskDesc,
+    onTaskAssigneeChange: setTaskAssignee,
+    onCreateTask: handleCreateTask,
+    onApproveTask: handleApproveTask,
+    onUpdateTask: handleUpdateTask,
+  };
+  const kbViewProps = {
+    kbDocs,
+    kbQuery,
+    selectedKbDoc,
+    kbEditingId,
+    kbTitle,
+    kbTagsInput,
+    kbContent,
+    kbSaving,
+    onKbQueryChange: setKbQuery,
+    onSearchKb: loadKbList,
+    onOpenKbDoc: handleOpenKbDoc,
+    onStartNewKbDoc: startNewKbDoc,
+    onStartEditKbDoc: startEditKbDoc,
+    onCancelEditKbDoc: () => setKbEditingId(null),
+    onKbTitleChange: setKbTitle,
+    onKbTagsInputChange: setKbTagsInput,
+    onKbContentChange: setKbContent,
+    onSaveKbDoc: handleSaveKbDoc,
+  };
 
   return (
     <div className={`layout ${isRightSidebarOpen ? "with-right-sidebar" : ""}`}>
@@ -831,46 +791,14 @@ function Workspace({ token, roomId, leave }: {
         </div>}
 
         {activeTab === "chat" ? (
-          <Chat messages={messages} members={memberById} actorId={actorId} readReceipts={readReceipts}
+          <Chat files={files} setFiles={setFiles} token={token} thinking={thinking} messages={messages} members={memberById} actorId={actorId} readReceipts={readReceipts}
+            relays={relays} relayOrder={relayOrder} setRelayOrder={setRelayOrder} onCancelRelay={handleCancelRelay}
             draft={draft} setDraft={setDraft} sending={sending} onSend={handleSend}
             reply={reply} setReply={setReply} inputRef={inputRef} onMention={insertMention} />
         ) : activeTab === "tasks" ? (
-          <TasksView
-            token={token}
-            tasks={tasks}
-            members={members}
-            memberById={memberById}
-            taskTitle={taskTitle}
-            taskDesc={taskDesc}
-            taskAssignee={taskAssignee}
-            onTaskTitleChange={setTaskTitle}
-            onTaskDescChange={setTaskDesc}
-            onTaskAssigneeChange={setTaskAssignee}
-            onCreateTask={handleCreateTask}
-            onApproveTask={handleApproveTask}
-            onUpdateTask={handleUpdateTask}
-          />
+          <TasksView {...tasksViewProps} />
         ) : (
-          <KbView
-            kbDocs={kbDocs}
-            kbQuery={kbQuery}
-            selectedKbDoc={selectedKbDoc}
-            kbEditingId={kbEditingId}
-            kbTitle={kbTitle}
-            kbTagsInput={kbTagsInput}
-            kbContent={kbContent}
-            kbSaving={kbSaving}
-            onKbQueryChange={setKbQuery}
-            onSearchKb={loadKbList}
-            onOpenKbDoc={handleOpenKbDoc}
-            onStartNewKbDoc={startNewKbDoc}
-            onStartEditKbDoc={startEditKbDoc}
-            onCancelEditKbDoc={() => setKbEditingId(null)}
-            onKbTitleChange={setKbTitle}
-            onKbTagsInputChange={setKbTagsInput}
-            onKbContentChange={setKbContent}
-            onSaveKbDoc={handleSaveKbDoc}
-          />
+          <KbView {...kbViewProps} />
         )}
       </main>
 
@@ -924,44 +852,12 @@ function Workspace({ token, roomId, leave }: {
 
           <div className="right-sidebar-body">
             {rightPanel === "tasks" ? (
-              <TasksView
-                docked
-                token={token}
-                tasks={tasks}
-                members={members}
-                memberById={memberById}
-                taskTitle={taskTitle}
-                taskDesc={taskDesc}
-                taskAssignee={taskAssignee}
-                onTaskTitleChange={setTaskTitle}
-                onTaskDescChange={setTaskDesc}
-                onTaskAssigneeChange={setTaskAssignee}
-                onCreateTask={handleCreateTask}
-                onApproveTask={handleApproveTask}
-                onUpdateTask={handleUpdateTask}
-              />
+              <TasksView docked {...tasksViewProps} />
             ) : (
               <KbView
                 docked
-                kbDocs={kbDocs}
-                kbQuery={kbQuery}
-                selectedKbDoc={selectedKbDoc}
-                kbEditingId={kbEditingId}
-                kbTitle={kbTitle}
-                kbTagsInput={kbTagsInput}
-                kbContent={kbContent}
-                kbSaving={kbSaving}
-                onKbQueryChange={setKbQuery}
-                onSearchKb={loadKbList}
-                onOpenKbDoc={handleOpenKbDoc}
-                onStartNewKbDoc={startNewKbDoc}
-                onStartEditKbDoc={startEditKbDoc}
-                onCancelEditKbDoc={() => setKbEditingId(null)}
+                {...kbViewProps}
                 onClearSelectedKbDoc={() => setSelectedKbDoc(null)}
-                onKbTitleChange={setKbTitle}
-                onKbTagsInputChange={setKbTagsInput}
-                onKbContentChange={setKbContent}
-                onSaveKbDoc={handleSaveKbDoc}
               />
             )}
           </div>

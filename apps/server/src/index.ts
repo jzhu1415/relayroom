@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { z } from "zod";
 import {
@@ -8,6 +9,7 @@ import {
   CreateMemberInputSchema,
   CreateTaskInputSchema,
   MarkReadInputSchema,
+  MAX_FILE_BYTES,
   MuseModeSchema,
   PostMessageInputSchema,
   ReportQuotaInputSchema,
@@ -18,16 +20,19 @@ import {
   WriteKbDocumentInputSchema,
 } from "@relayroom/shared";
 import { requireAuth } from "./auth.js";
+import { downloadAttachment, multipartMessage } from "./services/attachments.js";
 import { museStatuses } from "./muse.js";
 import { createMcpRouter } from "./mcp.js";
 import { rateLimitMiddleware } from "./rate-limit.js";
 import {
   approveTask,
+  cancelRelay,
   claimTask,
   completeTask,
   createMemberWithToken,
   createTask,
   getRoomWithMembers,
+  listActiveRelays,
   listAuditLogs,
   listReadReceipts,
   listTasks,
@@ -47,6 +52,7 @@ import {
 import type { AppVariables, Env } from "./types.js";
 import { processWakeEmails } from "./wake-email.js";
 
+export { AttachmentDO } from "./attachment-do.js";
 export { RoomDO } from "./room-do.js";
 const wakeEmailInput = z.object({ wakeEmail: z.string().trim().max(254).email().nullable() });
 
@@ -67,8 +73,9 @@ export function createApp() {
     if (err instanceof ServiceError) {
       return c.json({ error: err.code, message: err.message }, err.status);
     }
+    console.error("Request failed", err);
     return c.json(
-      { error: "internal_error", message: err.message || "Internal server error" },
+      { error: "internal_error", message: "Internal server error" },
       500,
     );
   });
@@ -181,8 +188,21 @@ export function createApp() {
     return c.json({ messages });
   });
 
-  app.post("/api/rooms/:roomId/messages", async (c) => {
+  app.get("/api/rooms/:roomId/messages/:messageId/files/:fileId", async c => {
+    const { roomId, messageId, fileId } = c.req.param();
+    return downloadAttachment(c.env, roomId, messageId, fileId);
+  });
+
+  app.post("/api/rooms/:roomId/messages", bodyLimit({
+    maxSize: MAX_FILE_BYTES + 128 * 1024,
+    onError: c => c.json({ error: "too_large", message: "附件合计不能超过 10 MB" }, 413),
+  }), async (c) => {
     const roomId = c.req.param("roomId");
+    if (/^multipart\/form-data\b/i.test(c.req.header("Content-Type") ?? "")) {
+      const payload = await multipartMessage(c.req.raw);
+      const message = await postMessage(c.env, roomId, c.get("actor"), payload);
+      return c.json({ message }, 201);
+    }
     const raw = await c.req.json().catch(() => null);
     const parsed = PostMessageInputSchema.safeParse(raw);
     if (!parsed.success) {
@@ -193,6 +213,19 @@ export function createApp() {
     }
     const message = await postMessage(c.env, roomId, c.get("actor"), parsed.data);
     return c.json({ message }, 201);
+  });
+
+  app.get("/api/rooms/:roomId/relays", async (c) => {
+    const roomId = c.req.param("roomId");
+    const relays = await listActiveRelays(c.env, roomId);
+    return c.json({ relays });
+  });
+
+  app.post("/api/rooms/:roomId/relays/:relayId/cancel", async (c) => {
+    const roomId = c.req.param("roomId");
+    const relayId = c.req.param("relayId");
+    const relay = await cancelRelay(c.env, roomId, c.get("actor"), relayId);
+    return c.json({ relay });
   });
 
   app.get("/api/rooms/:roomId/reads", async (c) => {

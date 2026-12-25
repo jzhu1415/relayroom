@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   TASK_TRANSITIONS,
+  isArtifactUrl,
   type Member,
   type Task,
   type TaskStatus,
@@ -16,7 +17,7 @@ import {
 import { MemberAvatar, resolveMemberAvatar } from "./MemberAvatar";
 
 type TasksViewProps = {
-  token: string;
+  isAdmin: boolean;
   tasks: Task[];
   members: Member[];
   memberById: Map<string, Member>;
@@ -89,7 +90,7 @@ function formatRelativeTime(iso: string): string {
 }
 
 export function TasksView({
-  token,
+  isAdmin,
   tasks,
   members,
   memberById,
@@ -259,7 +260,7 @@ export function TasksView({
             )}
           </div>
 
-          {t.artifactUrl && (
+          {t.artifactUrl && isArtifactUrl(t.artifactUrl) && (
             <a
               className="artifact-link"
               href={t.artifactUrl}
@@ -273,7 +274,7 @@ export function TasksView({
           )}
         </footer>
 
-        {t.status === "pending_approval" && (
+        {isAdmin && t.status === "pending_approval" && (
           <div
             className="task-approval-bar"
             onClick={(e) => e.stopPropagation()}
@@ -349,16 +350,10 @@ export function TasksView({
             </div>
           )}
 
-          {token && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setShowCreatePanel((prev) => !prev)}
-            >
-              <PlusIcon size={15} />
-              <span>新建任务</span>
-            </button>
-          )}
+          <button type="button" className="btn" onClick={() => setShowCreatePanel(prev => !prev)}>
+            <PlusIcon size={15} />
+            <span>新建任务</span>
+          </button>
         </div>
       </div>
 
@@ -394,7 +389,7 @@ export function TasksView({
         })}
       </div>
 
-      {token && showCreatePanel && (
+      {showCreatePanel && (
         <form
           className="task-create-panel"
           onSubmit={async (e) => {
@@ -535,7 +530,7 @@ export function TasksView({
                   <span className="field-label">负责人</span>
                   <select
                     className="select"
-                    disabled={!token || updatingTaskId === selectedTask.id}
+                    disabled={(!isAdmin && selectedTask.status === "pending_approval") || updatingTaskId === selectedTask.id}
                     value={selectedTask.assigneeId ?? ""}
                     onChange={(e) =>
                       void handleAssigneeChange(
@@ -558,7 +553,7 @@ export function TasksView({
                   <select
                     className="select"
                     disabled={
-                      !token ||
+                      (!isAdmin && selectedTask.status === "pending_approval") ||
                       updatingTaskId === selectedTask.id ||
                       TASK_TRANSITIONS[selectedTask.status].filter(
                         (s) => s !== "done",
@@ -626,7 +621,7 @@ export function TasksView({
                   <span className="muted">更新时间：</span>
                   <span>{new Date(selectedTask.updatedAt).toLocaleString()}</span>
                 </div>
-                {selectedTask.artifactUrl && (
+                {selectedTask.artifactUrl && isArtifactUrl(selectedTask.artifactUrl) && (
                   <div>
                     <span className="muted">产物链接：</span>
                     <a
@@ -642,7 +637,7 @@ export function TasksView({
                 )}
               </div>
 
-              {selectedTask.status === "pending_approval" && (
+              {isAdmin && selectedTask.status === "pending_approval" && (
                 <div className="modal-approval-actions">
                   <button
                     type="button"

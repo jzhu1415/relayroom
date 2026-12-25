@@ -1,6 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 
+export type ImageBlock = { type: "image"; mimeType: string; data: string };
+export type LoadImages = () => Promise<ImageBlock[]>;
+
 interface JsonRpcMessage {
   jsonrpc: "2.0";
   id?: number | string;
@@ -36,6 +39,7 @@ export class AcpClient {
   private outputChunks: string[] = [];
   private sessionId: string | null = null;
   private permissionCancelled = false;
+  private supportsImages = false;
 
   constructor(private readonly options: AcpClientOptions) {}
 
@@ -48,8 +52,9 @@ export class AcpClient {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    const rl = readline.createInterface({ input: this.proc.stdout });
-    rl.on("line", (line) => this.handleLine(line));
+    const proc = this.proc;
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on("line", line => { if (this.proc === proc) this.handleLine(line); });
 
     this.proc.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8").trim();
@@ -58,22 +63,29 @@ export class AcpClient {
       }
     });
 
-    this.proc.on("exit", (code, signal) => {
-      const err = new Error(`ACP process exited (code=${code}, signal=${signal})`);
-      for (const req of this.pending.values()) {
-        clearTimeout(req.timer);
-        req.reject(err);
-      }
-      this.pending.clear();
-      this.proc = null;
-      this.sessionId = null;
-    });
+    const failed = (error: Error) => {
+      if (this.proc === proc) this.close(error);
+    };
+    proc.on("error", failed);
+    proc.stdin.on("error", failed);
+    proc.on("exit", (code, signal) => failed(new Error(`ACP process exited (code=${code}, signal=${signal})`)));
 
-    await this.request("initialize", {
+    try {
+      await this.initialize();
+    } catch (error) {
+      if (this.proc === proc) this.close();
+      throw error;
+    }
+  }
+
+  private async initialize() {
+    const result = await this.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
       clientInfo: { name: "relayroom-bridge", version: "0.1.0" },
     });
+    const capabilities = result.agentCapabilities as { promptCapabilities?: { image?: boolean } } | undefined;
+    this.supportsImages = capabilities?.promptCapabilities?.image === true;
 
     const sessionRes = await this.request("session/new", {
       cwd: this.options.cwd,
@@ -87,15 +99,16 @@ export class AcpClient {
     this.sessionId = sid;
   }
 
-  async prompt(text: string): Promise<string> {
+  async prompt(text: string, loadImages?: LoadImages): Promise<string> {
     if (!this.proc || !this.sessionId) {
       await this.start();
     }
     this.outputChunks = [];
     this.permissionCancelled = false;
+    const images = this.supportsImages && loadImages ? await loadImages() : [];
     const res = await this.request("session/prompt", {
       sessionId: this.sessionId,
-      prompt: [{ type: "text", text }],
+      prompt: [{ type: "text", text }, ...images],
     });
 
     const collected = this.outputChunks.join("").trim();
@@ -110,7 +123,12 @@ export class AcpClient {
     return `（ACP 未返回文本输出，stopReason=${stopReason}）`;
   }
 
-  close(): void {
+  close(error = new Error("ACP session closed")): void {
+    for (const req of this.pending.values()) {
+      clearTimeout(req.timer);
+      req.reject(error);
+    }
+    this.pending.clear();
     if (this.proc) {
       this.proc.kill("SIGTERM");
       this.proc = null;
@@ -130,8 +148,7 @@ export class AcpClient {
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`ACP request '${method}' timed out after ${this.options.timeoutMs}ms`));
+        this.close(new Error(`ACP request '${method}' timed out after ${this.options.timeoutMs}ms`));
       }, this.options.timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });

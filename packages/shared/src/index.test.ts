@@ -1,6 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  CompleteTaskInputSchema,
+  validateFiles,
+  MessageSchema,
+  MAX_FILE_BYTES,
   buildKbSummary,
   canTransitionTask,
   extractMentions,
@@ -158,4 +162,39 @@ describe("read receipts schema", () => {
     assert.equal(SetMemberAvatarInputSchema.parse({ avatarUrl: null }).avatarUrl, null);
     assert.throws(() => SetMemberAvatarInputSchema.parse({ avatarUrl: "javascript:alert(1)" }));
   });
+});
+
+describe("message attachments", () => {
+  it("accepts common extensions case-insensitively and enforces aggregate limits", () => {
+    for (const ext of ["PNG", "jPeG", "gif", "webp", "pdf", "docx", "pptx", "xlsx", "txt", "zip", "mp3", "mp4"]) {
+      assert.equal(validateFiles([{ name: "文件." + ext, size: 1 }]), null);
+    }
+    const item = { name: "笔记.md", size: MAX_FILE_BYTES };
+    assert.equal(validateFiles([item]), null);
+    assert.ok(validateFiles([item, { ...item, size: 1 }]));
+    assert.ok(validateFiles(Array(6).fill({ ...item, size: 1 })));
+    assert.ok(validateFiles([{ ...item, size: 0 }]));
+    for (const name of ["x.html", "x.svg", "a.png.exe", "../x.jpg", "bad\u202ecode.pdf", "no-ext"]) {
+      assert.ok(validateFiles([{ name, size: 10 }]));
+    }
+  });
+
+  it("allows file-only messages on the wire while preventing forged JSON attachments", () => {
+    const file = { id: crypto.randomUUID(), name: "照片.png", size: 10, mimeType: "image/png" };
+    const message = {
+      id: "m1", roomId: "main", senderId: "owner", senderName: "owner", senderRole: "human",
+      seq: 1, content: "", mentions: [], taskId: null, replyToId: null, createdAt: new Date().toISOString(),
+    };
+    assert.equal(MessageSchema.safeParse(message).success, false);
+    assert.ok(MessageSchema.safeParse({ ...message, attachments: [file] }).success);
+    assert.equal(PostMessageInputSchema.safeParse({ content: "", attachments: [file] }).success, false);
+    assert.deepEqual(PostMessageInputSchema.parse({ content: "Hello", attachments: [file] }), { content: "Hello" });
+  });
+});
+
+it("allows only web URLs for task artifacts", () => {
+  for (const artifactUrl of ["data:text/html,foo", "javascript:alert(1)", "file:///etc/hosts", "invalid"]) {
+    assert.equal(CompleteTaskInputSchema.safeParse({ artifactUrl, resultSummary: "ok" }).success, false);
+  }
+  assert.ok(CompleteTaskInputSchema.safeParse({ artifactUrl: "https://example.com/", resultSummary: "ok" }).success);
 });

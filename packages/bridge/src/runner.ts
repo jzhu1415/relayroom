@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { AcpClient } from "./acp-client.js";
+import { AcpClient, type LoadImages } from "./acp-client.js";
 import type { BridgeConfig } from "./config.js";
 
 export interface PromptRunner {
-  runPrompt(prompt: string): Promise<string>;
+  runPrompt(prompt: string, loadImages?: LoadImages): Promise<string>;
   close(): void;
 }
 
@@ -67,8 +67,12 @@ export function createRunner(
             resolve(stdout.trim() || "(command completed with empty output)");
           });
 
-          child.stdin.write(prompt);
-          child.stdin.end();
+          child.stdin.on("error", err => {
+            clearTimeout(timer);
+            child.kill("SIGTERM");
+            reject(err);
+          });
+          child.stdin.end(prompt);
         });
       },
       close() {},
@@ -85,7 +89,7 @@ export function createRunner(
   });
 
   return {
-    runPrompt: (prompt: string) => acp.prompt(prompt),
+    runPrompt: (prompt, loadImages) => acp.prompt(prompt, loadImages),
     close: () => acp.close(),
   };
 }

@@ -1,40 +1,12 @@
 import { it } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { readdirSync, readFileSync } from "node:fs";
+import { roomFixture } from "./test-room.js";
 import { createMcpRouter } from "./mcp.js";
 import { createMemberWithToken, getRoomWithMembers, postMessage, reportQuota } from "./room-service.js";
-import type { AuthActor, Env } from "./types.js";
 
 // Exercise the real migrations, SQL, bearer auth and JSON-RPC router offline.
 function fixture() {
-  const db = new DatabaseSync(":memory:");
-  const migrations = new URL("../migrations/", import.meta.url);
-  for (const file of readdirSync(migrations).filter(f => f.endsWith(".sql")).sort()) {
-    db.exec(readFileSync(new URL(file, migrations), "utf8"));
-  }
-  let seq = 0;
-  const env = {
-    DB: {
-      prepare(sql: string) {
-        const statement = db.prepare(sql);
-        return { bind(...values: SQLInputValue[]) {
-          const args = Object.fromEntries(values.map((value, i) => [i + 1, value]));
-          const run = () => ({
-            results: statement.all(args),
-            meta: db.prepare("SELECT changes() AS changes").get(),
-          });
-          return { run, first: () => statement.get(args), all: run };
-        } };
-      },
-      batch: (items: { run(): unknown }[]) => items.map(item => item.run()),
-    },
-    ROOM_DO: {
-      idFromName: () => "main",
-      get: () => ({ fetch: (url: string) => Response.json(url.endsWith("next-seq") ? { seq: ++seq } : {}) }),
-    },
-  } as unknown as Env;
-  const owner: AuthActor = { id: "owner", name: "Owner", roomId: "main", platform: "web", role: "human", isAdmin: true };
+  const { db, env, owner } = roomFixture();
   const add = (name: string) => createMemberWithToken(env, "main", owner, { name, platform: "muse", role: "agent" });
   const send = (content: string, replyToId?: string) => postMessage(env, "main", owner, { content, replyToId });
   const router = createMcpRouter();

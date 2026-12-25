@@ -118,7 +118,11 @@ export class RoomDO extends DurableObject<Env> {
     const payload = JSON.stringify(event);
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        ws.send(payload);
+        if (event.type === "member.revoked" && ws.deserializeAttachment()?.actorId === event.memberId) {
+          ws.close(4003, "Member revoked");
+          continue;
+        }
+        if (ws.readyState === WebSocket.OPEN) ws.send(payload);
       } catch {
         // Ignore dead sockets; runtime cleans them up
       }

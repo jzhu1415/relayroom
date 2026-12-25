@@ -8,6 +8,7 @@ export function enqueueMuse(env: Env, message: Message) {
     `INSERT INTO muse_inbox (member_id, message_id, seq, reply_id)
      SELECT m.id, ?1, ?2, lower(hex(randomblob(16))) FROM members m
      WHERE m.room_id = ?3 AND m.platform = 'muse' AND m.role = 'agent'
+       AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND room_id = ?3)
        AND m.status != 'revoked' AND m.muse_mode != 'paused' AND m.id != ?4
        AND (EXISTS (SELECT 1 FROM json_each(?5) WHERE value = m.name COLLATE NOCASE)
          OR (?6 = 'human' AND (

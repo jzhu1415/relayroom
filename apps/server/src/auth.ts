@@ -96,7 +96,10 @@ export const requireAuth: MiddlewareHandler<{
 }> = async (c, next) => {
   const token = extractBearerToken(
     c.req.header("Authorization"),
-    c.req.query("token"),
+    // Browser WebSocket upgrades cannot set Authorization. File downloads
+    // and other REST calls use bearer headers so URLs can safely be copied.
+    c.req.path.endsWith("/ws") && c.req.header("Upgrade")?.toLowerCase() === "websocket"
+      ? c.req.query("token") : undefined,
   );
   if (!token) {
     return c.json(
