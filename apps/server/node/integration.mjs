@@ -91,7 +91,11 @@ try {
   assert(!fs.existsSync(orphan));
   fixture.close();
   await start();
-  assert.match(await (await request("/")).text(), /id="root"/);
+  const html = await (await request("/")).text();
+  assert.match(html, /id="root"/);
+  for (const [, asset] of html.matchAll(/(?:src|href)="([^"]+)"/g))
+    assert((await request(asset)).ok);
+  assert.equal((await request("/room.db")).status, 404);
   assert((await json("/health")).ok);
   assert.equal(
     (
@@ -176,8 +180,9 @@ try {
   const mock = tmp + "/mock.mjs";
   fs.writeFileSync(
     mock,
-    `globalThis.fetch=async(url,opts)=>{
+    `let attempts=0;globalThis.fetch=async(url,opts)=>{
  if(url.href!==${JSON.stringify("https://mock.invalid" + url)}||opts.headers.Authorization!=='Bearer synthetic')throw Error('Unexpected export request')
+ if(!attempts++)return new Response(null,{status:429,headers:{'Retry-After':'1'}})
  return new Response('offline')
  }`,
   );

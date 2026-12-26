@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 // Offline only. Never run against a live writer.
 import fs from "node:fs";
 import path from "node:path";
@@ -84,11 +85,28 @@ async function run() {
         encodeURIComponent(f.message) +
         "/files/" +
         f.id;
-      const response = await fetch(new URL(route, origin), {
-        headers: { Authorization: "Bearer " + token },
-        redirect: "error",
-        signal: AbortSignal.timeout(120000),
-      });
+      let response;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await sleep(550);
+        response = await fetch(new URL(route, origin), {
+          headers: { Authorization: "Bearer " + token },
+          redirect: "error",
+          signal: AbortSignal.timeout(120000),
+        });
+        if (response.status !== 429) break;
+        await response.body?.cancel();
+        if (attempt < 3)
+          await sleep(
+            1000 *
+              Math.max(
+                1,
+                Math.min(
+                  120,
+                  Number(response.headers.get("Retry-After")) || 60,
+                ),
+              ),
+          );
+      }
       assert.equal(response.status, 200);
       await store.put(f.id, response.body, f.size);
     }

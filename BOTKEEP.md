@@ -41,7 +41,7 @@ sqlite3 -bail "$PRIVATE/source.db" < "$PRIVATE/d1.sql"
 sqlite3 "$PRIVATE/source.db" 'PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT room_id,count(*),max(seq) FROM messages GROUP BY room_id;'
 ```
 
-3. 在解压包根目录设置 SOURCE_URL 为原 HTTPS 源，SOURCE_TOKEN 经安全环境注入具有该房间权限的成员凭据。多房间可用 SOURCE_TOKENS JSON 对象按房间 ID 配置。导入按实际迁移生成目标表，比对列名、类型、非空与主键，事务复制所有业务表并打印计数。按 messages.attachments_json 从原 GET /api/rooms/{room}/messages/{message}/files/{file} 单独取字节，不跟随重定向。任何失败均不发布目标。大量文件若遇到限流，等待窗口后重试，必要时降低请求频率。原元数据无哈希，只能核实长度，另行比对独立抽样下载。
+3. 在解压包根目录设置 SOURCE_URL 为原 HTTPS 源，SOURCE_TOKEN 经安全环境注入具有该房间权限的成员凭据。多房间可用 SOURCE_TOKENS JSON 对象按房间 ID 配置。导入按实际迁移生成目标表，比对列名、类型、非空与主键，事务复制所有业务表并打印计数。按 messages.attachments_json 从原 GET /api/rooms/{room}/messages/{message}/files/{file} 单独取字节，不跟随重定向。任何失败均不发布目标。逐个请求间隔至少 550 毫秒，429 按 Retry-After 最多重试三次。原元数据无哈希，只能核实长度，另行比对独立抽样下载。
 
 ```sh
 node transfer.mjs import "$PRIVATE/source.db" "$PRIVATE/candidate"
