@@ -57,12 +57,15 @@ export class RelayRoomBridge {
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private connectTimeoutTimer: NodeJS.Timeout | null = null;
   private stopped = false;
   private reconnectAttempt = 0;
+  private lastPongAt = 0;
   private actor: BridgeActor | null = null;
   private queue: Promise<void> = Promise.resolve();
   private lastReportedQuotas = new Map<string, ProbedQuota>();
   private lastQuotaProbeAt = 0;
+  private quotaBackoffUntil = 0;
   private probingQuota = false;
 
   constructor(
@@ -87,6 +90,7 @@ export class RelayRoomBridge {
     this.stopped = true;
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.connectTimeoutTimer) clearTimeout(this.connectTimeoutTimer);
     this.ws?.close();
     this.ws = null;
     this.runner.close();
@@ -122,14 +126,33 @@ export class RelayRoomBridge {
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
+    if (this.connectTimeoutTimer) clearTimeout(this.connectTimeoutTimer);
+    this.connectTimeoutTimer = setTimeout(() => {
+      if (this.ws === ws && ws.readyState === WebSocket.CONNECTING) {
+        this.log("WebSocket connect timeout (15s); closing and retrying...");
+        try {
+          ws.close();
+        } catch {
+          // Ignore close error
+        }
+        this.scheduleReconnect("connect timeout");
+      }
+    }, 15_000);
+
     ws.addEventListener("open", () => {
+      if (this.connectTimeoutTimer) {
+        clearTimeout(this.connectTimeoutTimer);
+        this.connectTimeoutTimer = null;
+      }
       this.reconnectAttempt = 0;
+      this.lastPongAt = Date.now();
       this.log("WebSocket connected.");
       this.startHeartbeat();
       void this.syncQuota(true);
     });
 
     ws.addEventListener("message", (event) => {
+      this.lastPongAt = Date.now();
       if (typeof event.data !== "string") return;
       let parsed: WsServerEvent;
       try {
@@ -141,23 +164,13 @@ export class RelayRoomBridge {
     });
 
     ws.addEventListener("close", (event) => {
-      this.stopHeartbeat();
-      this.ws = null;
-      if (this.stopped) return;
+      if (this.ws !== ws) return;
       if (event.code === 4003) {
         this.log("Member access revoked. Stopping bridge.");
         this.stop();
         return;
       }
-      const delay = Math.min(
-        this.config.reconnectBaseMs * Math.pow(2, this.reconnectAttempt),
-        60_000,
-      );
-      this.reconnectAttempt += 1;
-      this.log(
-        `WebSocket closed (code=${event.code}). Reconnecting in ${delay}ms...`,
-      );
-      this.reconnectTimer = setTimeout(() => this.connect(), delay);
+      this.scheduleReconnect(`code=${event.code}`);
     });
 
     ws.addEventListener("error", () => {
@@ -165,11 +178,44 @@ export class RelayRoomBridge {
     });
   }
 
+  private scheduleReconnect(reason: string): void {
+    if (this.connectTimeoutTimer) {
+      clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
+    this.stopHeartbeat();
+    this.ws = null;
+    if (this.stopped || this.reconnectTimer) return;
+    const delay = Math.min(
+      this.config.reconnectBaseMs * Math.pow(2, this.reconnectAttempt),
+      60_000,
+    );
+    this.reconnectAttempt += 1;
+    this.log(`WebSocket closed (${reason}). Reconnecting in ${delay}ms...`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+      const ws = this.ws;
+      if (!ws) return;
+      const staleThresholdMs = Math.max(this.config.heartbeatIntervalMs * 3, 90_000);
+      if (Date.now() - this.lastPongAt > staleThresholdMs) {
+        this.log("WebSocket pong timeout; reconnecting...");
+        try {
+          ws.close();
+        } catch {
+          // Ignore close error
+        }
+        this.scheduleReconnect("pong timeout");
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
       }
       if (Date.now() - this.lastQuotaProbeAt >= 120_000) {
         void this.syncQuota(false);
@@ -180,6 +226,7 @@ export class RelayRoomBridge {
   private async syncQuota(force: boolean): Promise<void> {
     const self = this.actor;
     if (!self || this.stopped || this.probingQuota) return;
+    if (!force && Date.now() < this.quotaBackoffUntil) return;
     this.probingQuota = true;
     this.lastQuotaProbeAt = Date.now();
     try {
@@ -207,11 +254,13 @@ export class RelayRoomBridge {
           resetAt: probed.resetAt,
         });
         this.lastReportedQuotas.set(key, probed);
+        this.quotaBackoffUntil = 0;
         this.log(
           `Synced ${probed.platform} (${probed.window}) quota: ${probed.remainingPct}% remaining`,
         );
       }
     } catch (err) {
+      this.quotaBackoffUntil = Date.now() + 10 * 60_000;
       this.log(
         `[quota sync error] ${err instanceof Error ? err.message : String(err)}`,
       );
